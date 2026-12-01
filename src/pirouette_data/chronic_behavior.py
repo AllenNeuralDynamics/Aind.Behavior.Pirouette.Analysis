@@ -15,12 +15,14 @@ Pipeline (Code Ocean)::
   blocks of whole hours, so each file belongs to exactly one segment, by the hour
   in its name. Samples are only cropped at the two ends of the epoch.
 * **Modalities.** The chronic behavior capsule computes each modality's rows for
-  one segment (:meth:`Modality.compute_segment`). The collector, per modality:
-  lists the segment parts in segment order (:func:`segment_parts`), concatenates
-  them (:func:`concatenate_segments`), applies the modality's own step to the
-  whole table (:meth:`Modality.finalize`; luminance: normalization and the light
-  state) and plots it (:meth:`Modality.plot`). A folder of parts with no
-  registered modality gets the generic steps: no finalize, an envelope plot.
+  one segment (:meth:`Modality.compute_segment`) and writes them flat in its
+  results, ``<session>_<modality>_segment<NNNN>.parquet``. The collector, per
+  modality found in those names: lists the segment parts in segment order
+  (:func:`segment_parts`), concatenates them into the modality's folder
+  (:func:`concatenate_segments`), applies the modality's own step to the whole
+  table (:meth:`Modality.finalize`; luminance: normalization and the light state)
+  and plots it (:meth:`Modality.plot`). Parts of a modality with no registered
+  class get the generic steps: no finalize, an envelope plot.
 
 Table format (every modality, parquet and npy alike)
 ----------------------------------------------------
@@ -392,23 +394,29 @@ def load_segment_jobs(data_dir: Path) -> dict[str, list[dict]]:
     return {s: sorted(j, key=lambda job: job["segment_index"]) for s, j in jobs.items()}
 
 
-def modality_folders(data_dir: Path) -> dict[str, Path]:
-    """{modality: folder}: every folder (top level or one down) holding segment
-    parts or empty-segment markers. The folder name is the modality."""
-    folders = {}
-    for base in [data_dir] + sorted(p for p in data_dir.iterdir() if p.is_dir()):
-        for d in sorted(p for p in base.iterdir() if p.is_dir()):
-            if any(d.glob(f"*_segment*{PART_SUFFIX}")) or any(d.glob(f"*_segment*{EMPTY_SUFFIX}")):
-                folders.setdefault(d.name, d)
-    return folders
+_PART_RE = re.compile(rf"_segment(\d+)({re.escape(PART_SUFFIX)}|{re.escape(EMPTY_SUFFIX)})$")
 
 
-def segment_parts(folder: Path, session_name: str, modality: str) -> tuple[list[Path], list[Path]]:
-    """(parts, empty-segment markers) of one session's modality, in segment order."""
-    prefix = f"{session_name}_{modality}_segment"
-    parts = sorted(folder.glob(f"{prefix}*{PART_SUFFIX}"), key=lambda p: segment_index_of(p.name))
-    empty = sorted(folder.glob(f"{prefix}*{EMPTY_SUFFIX}"), key=lambda p: segment_index_of(p.name))
-    return parts, empty
+def segment_parts(data_dir: Path, session_name: str) -> dict[str, tuple[list[Path], list[Path]]]:
+    """{modality: (parts, empty-segment markers)} of one session, each in segment order.
+
+    The chronic behavior capsule writes its parts flat in its results:
+    ``<session>_<modality>_segment<NNNN>.parquet`` or ``..._EMPTY.txt``. The
+    modality is the name between the session and ``_segment``. Searched in
+    data_dir and one folder down.
+    """
+    prefix = f"{session_name}_"
+    found: dict[str, tuple[dict, dict]] = {}
+    for pattern in (f"{prefix}*_segment*{PART_SUFFIX}", f"{prefix}*_segment*{EMPTY_SUFFIX}"):
+        for p in find_files(data_dir, pattern):
+            m = _PART_RE.search(p.name)
+            if m is None:
+                continue
+            modality = p.name[len(prefix): m.start()]
+            parts, empty = found.setdefault(modality, ({}, {}))
+            (parts if m.group(2) == PART_SUFFIX else empty)[int(m.group(1))] = p
+    return {name: ([parts[i] for i in sorted(parts)], [empty[i] for i in sorted(empty)])
+            for name, (parts, empty) in sorted(found.items())}
 
 
 def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch) -> Table:
@@ -594,8 +602,8 @@ class Modality:
     * :meth:`plot` (collector): the figure; by default one envelope panel per
       numeric column (:func:`plot_envelope`).
 
-    ``Modality(name)`` is the generic modality, used for a folder of parts with
-    no registered modality.
+    ``Modality(name)`` is the generic modality, used for parts of a modality
+    with no registered class.
     """
 
     name = ""
@@ -836,7 +844,7 @@ MODALITIES: dict[str, Modality] = {m.name: m for m in (Acceleration(), Luminance
 
 
 def modality(name: str) -> Modality:
-    """The registered modality, or the generic one for an unknown folder name."""
+    """The registered modality, or the generic one for an unknown modality name."""
     return MODALITIES.get(name) or Modality(name)
 
 
@@ -895,10 +903,18 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
 
 
 def run_segment(data_dir: Path, results_dir: Path) -> dict:
-    """Compute every modality of the behavior job(s) found in data_dir."""
+    """Compute every modality of the behavior job(s) found in data_dir.
+
+    Everything is written flat in results_dir (no per-modality folders): each
+    part ``<session>_<modality>_segment<NNNN>.parquet`` (or ``..._EMPTY.txt``) and
+    a copy of the job. The names are unique per segment, so the collect
+    connection merges all instances into one folder; the collector sorts the
+    parts into modality folders.
+    """
     import pyarrow.parquet as pq
 
     summary = {}
+    results_dir.mkdir(parents=True, exist_ok=True)
     for job_path in find_files(data_dir, f"{JOB_PREFIX}*.json"):
         job = json.loads(job_path.read_text())
         epoch = Epoch.from_dict(job["epoch"])
@@ -906,8 +922,7 @@ def run_segment(data_dir: Path, results_dir: Path) -> dict:
         # The collector reads every segment's job (parameters, epoch) from here
         (results_dir / job_path.name).write_text(job_path.read_text())
         for name in job["modalities"]:
-            out_dir = results_dir / name
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = results_dir
             path = MODALITIES[name].compute_segment(job, epoch, out_dir)
             if path is None:
                 marker = out_dir / f"{part_name(epoch.session_name, name, job['segment_index'])}{EMPTY_SUFFIX}"
