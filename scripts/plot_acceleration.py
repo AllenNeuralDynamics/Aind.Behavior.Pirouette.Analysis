@@ -12,7 +12,7 @@ multi-day recordings.
 Usage
 -----
     python scripts/plot_acceleration.py DATASET_PATH
-    python scripts/plot_acceleration.py DATASET_PATH --timespan 2 14 --bin-size 30
+    python scripts/plot_acceleration.py DATASET_PATH --start-hour 2 --end-hour 14 --bin-size 0.05
     python scripts/plot_acceleration.py DATASET_PATH --save-dir figures --no-show
 
 ``DATASET_PATH`` is the dataset root (local path or ``s3://bucket/prefix`` URI);
@@ -29,6 +29,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.patches import Patch
 from matplotlib.ticker import MultipleLocator
 from tqdm import tqdm
 
@@ -39,6 +40,7 @@ from pirouette_data.kinematics import (
     SECONDS_PER_HOUR,
     bin_bno_chunks,
     finalize_binned_acceleration,
+    find_acceleration_gaps,
     first_bno_seconds,
     list_bno_chunks,
     rebin_acceleration,
@@ -81,6 +83,32 @@ def pacific_time_of_day_s(harp_seconds: float) -> float:
     return ts.hour * 3600 + ts.minute * 60 + ts.second + ts.microsecond / 1e6
 
 
+def export_series(series: pd.DataFrame, origin: float, stem: Path) -> None:
+    """Write the binned series as ``<stem>.parquet`` and ``<stem>.npy``.
+
+    Columns / fields (all float64): ``harp_time_s`` (Harp time of each bin's start,
+    seconds), ``x``, ``y``, ``z`` and ``absolute`` (the 3D magnitude). Empty bins
+    (recording gaps) are kept as NaN so the time grid stays regular. The ``.npy``
+    is a structured array: load with ``np.load(path)`` and index by field name,
+    e.g. ``arr["absolute"]``.
+    """
+    table = pd.DataFrame(
+        {
+            "harp_time_s": origin + series["time_h"].to_numpy() * SECONDS_PER_HOUR,
+            "x": series["x"].to_numpy(),
+            "y": series["y"].to_numpy(),
+            "z": series["z"].to_numpy(),
+            "absolute": series["magnitude"].to_numpy(),
+        }
+    )
+    # Append extensions rather than replacing a suffix: the stem has a decimal point.
+    parquet_path = stem.parent / f"{stem.name}.parquet"
+    npy_path = stem.parent / f"{stem.name}.npy"
+    table.to_parquet(parquet_path, index=False)
+    np.save(npy_path, table.to_records(index=False))
+    print(f"Saved {parquet_path} and {npy_path}")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -93,12 +121,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--timespan",
-        nargs=2,
+        "--start-hour",
         type=float,
-        metavar=("START_H", "END_H"),
         default=None,
-        help="Span to plot, in hours since the first BNO sample (default: all data).",
+        help="Only use data from this many hours after the first BNO sample (default: start).",
+    )
+    parser.add_argument(
+        "--end-hour",
+        type=float,
+        default=None,
+        help="Only use data before this many hours after the first BNO sample (default: end).",
     )
     parser.add_argument(
         "--bin-size",
@@ -106,7 +138,7 @@ def parse_args() -> argparse.Namespace:
         default=0.1,
         help=(
             "Temporal resolution: width of each bin in HOURS (default: 0.1 = 6 min). "
-            "The number of bins follows from the timespan. Minimum 1 s (~0.000278 h)."
+            "The number of bins follows from the start/end hours. Minimum 1 s (~0.000278 h)."
         ),
     )
     parser.add_argument(
@@ -134,14 +166,20 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Figure width in inches (default: 16, i.e. 16:9 with the default height).",
     )
-    parser.add_argument("--save-dir", type=Path, default=None, help="Save the figure here.")
+    parser.add_argument("--save-dir", type=Path, default=None, help="Save the figure, parquet and npy here.")
     parser.add_argument("--no-show", action="store_true", help="Do not open a plot window.")
     args = parser.parse_args()
 
     if args.bin_size * SECONDS_PER_HOUR < 1:
         parser.error("--bin-size must be at least 1 second (0.000278 hours)")
-    if args.timespan is not None and args.timespan[1] <= args.timespan[0]:
-        parser.error("--timespan END_H must be greater than START_H")
+    if args.start_hour is not None and args.start_hour < 0:
+        parser.error("--start-hour must be >= 0")
+    if (
+        args.start_hour is not None
+        and args.end_hour is not None
+        and args.end_hour <= args.start_hour
+    ):
+        parser.error("--end-hour must be greater than --start-hour")
     return args
 
 
@@ -158,11 +196,8 @@ def main() -> None:
     origin = first_bno_seconds(chunks[0][0], s3_client=client)
     first_chunk_start = math.floor(origin / SECONDS_PER_HOUR) * SECONDS_PER_HOUR
 
-    if args.timespan is None:
-        start_s, end_s = None, None
-    else:
-        start_s = origin + args.timespan[0] * SECONDS_PER_HOUR
-        end_s = origin + args.timespan[1] * SECONDS_PER_HOUR
+    start_s = None if args.start_hour is None else origin + args.start_hour * SECONDS_PER_HOUR
+    end_s = None if args.end_hour is None else origin + args.end_hour * SECONDS_PER_HOUR
 
     selected = []
     for source, stamp in chunks:
@@ -172,7 +207,7 @@ def main() -> None:
             selected.append(source)
     if not selected:
         raise SystemExit(
-            f"No files overlap the requested timespan "
+            f"No files overlap the requested start/end hours "
             f"({len(chunks)} files cover ~{len(chunks)} h from the recording start)."
         )
     print(f"Using {len(selected)} of {len(chunks)} hourly files.")
@@ -225,7 +260,23 @@ def main() -> None:
         spine.set_visible(False)
     ax_tod.set_title(f"BNO055 acceleration ({args.bin_size:g} h bins)")
 
+    # Recording gaps (no samples for at least one bin width): salmon shading.
+    gaps_s = find_acceleration_gaps(base, bin_size_s, start_s, end_s)
+    gaps_h = (gaps_s - origin) / SECONDS_PER_HOUR
+    gap_spans = [(a, b - a) for a, b in gaps_h]
+
     for ax, channel in zip(panels, ACCEL_CHANNELS):
+        if gap_spans:
+            ax.broken_barh(
+                gap_spans,
+                (0, 1),
+                transform=ax.get_xaxis_transform(),
+                facecolor="salmon",
+                edgecolor="salmon",
+                linewidth=0.5,
+                alpha=0.5,
+                zorder=0,
+            )
         ax.plot(time_h, series[channel].to_numpy(), lw=0.5, alpha=0.75, color="k")
         ax.set_ylabel(f"{PANEL_LABELS[channel]}\n({ACCEL_UNIT})")
         ax.spines[["top", "right"]].set_visible(False)
@@ -234,14 +285,25 @@ def main() -> None:
         # Ticks at whole days (one per light/dark cycle), thinned to avoid overlap.
         days_per_tick = max(1, math.ceil(span_h / 24 / 14))
         panels[-1].xaxis.set_major_locator(MultipleLocator(24 * days_per_tick))
+    if gap_spans:
+        panels[0].legend(
+            handles=[Patch(facecolor="salmon", alpha=0.5, label="No data (gap)")],
+            loc="upper right",
+            frameon=False,
+        )
     ax_tod.set_xlim(t_lo, t_hi)  # axes are shared, so this sets all panels
 
     if args.save_dir is not None:
         args.save_dir.mkdir(parents=True, exist_ok=True)
         name = Path(root).name or "acceleration"
-        out = args.save_dir / f"acceleration_{name}.png"
-        fig.savefig(out, dpi=200)
-        print(f"Saved {out}")
+        lo = "start" if args.start_hour is None else f"{args.start_hour:g}"
+        hi = "end" if args.end_hour is None else f"{args.end_hour:g}"
+        span = "all" if (lo, hi) == ("start", "end") else f"{lo}-{hi}h"
+        stem = args.save_dir / f"acceleration_{name}_{span}_{args.bin_size:g}hbins"
+        png_path = stem.parent / f"{stem.name}.png"
+        fig.savefig(png_path, dpi=200)
+        print(f"Saved {png_path}")
+        export_series(series, origin, stem)
     if not args.no_show:
         plt.show()
 

@@ -1290,3 +1290,39 @@ def bin_bno_chunks(
             results = threads.map(load, sources)
             parts = list(progress(results) if progress is not None else results)
     return combine_binned_acceleration(parts)
+
+
+def find_acceleration_gaps(
+    base: pd.DataFrame,
+    min_gap_s: float = BASE_BIN_S,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+) -> np.ndarray:
+    """Find recording gaps (stretches with no BNO samples) in 1 s base bins.
+
+    Parameters
+    ----------
+    base:
+        Combined 1 s base bins, indexed by absolute Harp second (see
+        :func:`bin_bno_chunks`).
+    min_gap_s:
+        Only gaps at least this long (seconds) are reported.
+    start_seconds, end_seconds:
+        Optional Harp-time bounds; only gaps between data inside them are reported.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of shape ``(n_gaps, 2)`` with each gap's ``[start, end)`` in Harp
+        seconds (accurate to one base bin).
+    """
+    seconds = np.sort(base.index.to_numpy().astype("int64"))
+    if start_seconds is not None:
+        seconds = seconds[seconds >= np.floor(start_seconds)]
+    if end_seconds is not None:
+        seconds = seconds[seconds < np.ceil(end_seconds)]
+    missing = np.diff(seconds) - 1  # empty base bins between consecutive filled ones
+    hit = np.flatnonzero(missing * BASE_BIN_S >= max(min_gap_s, BASE_BIN_S))
+    starts = seconds[hit] + 1
+    ends = seconds[hit + 1]
+    return np.column_stack([starts, ends]).astype("float64")
