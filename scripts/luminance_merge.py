@@ -5,7 +5,7 @@ Reads every ``*_luminance_chunk.npz`` found (recursively) under ``--chunks-dir``
 applies the whole-session steps that cannot be done per chunk: the two-sample
 average (so chunk boundaries are seamless) and the min-max scaling (see --scaling).
 
-Outputs, written to ``--save-dir`` as ``<session>_<camera>_luminance.*``:
+Outputs, written to ``--save-dir`` as ``<session>_luminance.*``:
 
 * ``.npy`` — float64 ``(N, 2)``: column 0 = Harp timestamp (s), column 1 =
   normalized luminance in [0, 1].
@@ -54,6 +54,14 @@ def main() -> None:
     p.add_argument("--high-percentile", type=float,
                    default=luminance.DEFAULT_HIGH_PERCENTILE,
                    help="Percentile mapped to 1 (relative scaling).")
+    p.add_argument("--start-hour", type=float,
+                   default=float(os.environ["START_HOUR"]) if os.environ.get("START_HOUR") else None,
+                   help="Only use data from this many hours after the experiment start "
+                        "(first frame) onward. Chunks are 1 h long, so whole chunks are "
+                        "selected and the result is then trimmed exactly.")
+    p.add_argument("--end-hour", type=float,
+                   default=float(os.environ["END_HOUR"]) if os.environ.get("END_HOUR") else None,
+                   help="Only use data before this many hours after the experiment start.")
     p.add_argument("--format", dest="output_format", choices=("parquet", "csv"),
                    default=os.getenv("OUTPUT_FORMAT", "parquet"))
     p.add_argument("--shade-gaps", action=argparse.BooleanOptionalAction,
@@ -63,6 +71,10 @@ def main() -> None:
     p.add_argument("--gap-seconds", type=float, default=None,
                    help="Spacing (s) above which samples count as a gap "
                         "(default: 10x the median spacing).")
+    p.add_argument("--light-cycle", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="Fit the light/dark-cycle model; adds the light-state plot "
+                        "(the default plot), light-state .npy and ramp plots (default on).")
     p.add_argument("--show", action="store_true",
                    help="Also display the plot in a window (it is always saved).")
     args = p.parse_args()
@@ -89,11 +101,12 @@ def main() -> None:
     tables, meta = luminance.load_chunk_results(paths)
     df = luminance.combine_chunk_tables(
         tables, low=args.low_percentile, high=args.high_percentile,
-        scaling=args.scaling,
+        scaling=args.scaling, start_harp=meta.get("start_harp"),
+        start_hour=args.start_hour, end_hour=args.end_hour,
     )
-    stem = f"{meta['session']}_{meta['camera']}_luminance"
+    stem = f"{meta['session']}_luminance"
     out = luminance.save_outputs(df, save_dir, stem, args.output_format, args.show,
-                                args.shade_gaps, args.gap_seconds)
+                                args.shade_gaps, args.gap_seconds, args.light_cycle)
     print(f"Merged {len(paths)} chunk files, {len(df):,} samples -> "
           + ", ".join(str(v) for v in out.values()))
 

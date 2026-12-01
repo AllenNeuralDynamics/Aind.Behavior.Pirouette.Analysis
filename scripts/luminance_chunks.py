@@ -67,6 +67,14 @@ def main() -> None:
     p.add_argument("--limit-files", type=int, default=_env_int_or_none("MAX_FILES"),
                    help="Consider only the first N chunks of the session (testing); "
                         "applied before sharding.")
+    p.add_argument("--start-hour", type=float,
+                   default=float(os.environ["START_HOUR"]) if os.environ.get("START_HOUR") else None,
+                   help="Only use data from this many hours after the experiment start "
+                        "(first frame) onward. Chunks are 1 h long, so whole chunks are "
+                        "selected and the result is then trimmed exactly.")
+    p.add_argument("--end-hour", type=float,
+                   default=float(os.environ["END_HOUR"]) if os.environ.get("END_HOUR") else None,
+                   help="Only use data before this many hours after the experiment start.")
     p.add_argument("--sample-hz", type=float,
                    default=float(os.getenv("SAMPLE_HZ") or 0.25),
                    help="Target sampling rate in Hz (0.25 = one keyframe per GOP).")
@@ -103,6 +111,10 @@ def main() -> None:
     keys = ingestion.list_camera_csv_keys(video_uri, args.camera, s3_client=s3)
     if not keys:
         raise SystemExit(f"No CSV files found for {args.camera!r} under {video_uri!r}.")
+    keys = luminance.select_keys_by_hours(keys, args.start_hour, args.end_hour)
+    if not keys:
+        raise SystemExit(f"No chunks between hours {args.start_hour} and {args.end_hour}.")
+    start_harp = ingestion.get_experiment_start_harp(video_uri, args.camera, s3_client=s3)
     if args.limit_files is not None:
         keys = keys[: args.limit_files]
     mine = luminance.select_shard(keys, args.shard_index, args.num_shards)
@@ -132,7 +144,7 @@ def main() -> None:
         decode_threads=args.decode_threads,
     ):
         luminance.save_chunk_result(
-            save_dir, table, session, args.camera, args.sample_hz, used
+            save_dir, table, session, args.camera, args.sample_hz, used, start_harp
         )
     print(f"{tag}: wrote {len(todo)} chunk files to {save_dir}")
 

@@ -6,7 +6,7 @@ previous one, then rescales to the session min-max (0-1; see --scaling).
 See :mod:`pirouette_data.luminance` for the sampling modes and their speed.
 
 Outputs (also see ``luminance_chunks.py`` / ``luminance_merge.py`` for a
-distributed version of this same pipeline), all written to ``--save-dir`` (``<session>_<camera>_luminance.*``):
+distributed version of this same pipeline), all written to ``--save-dir`` (``<session>_luminance.*``):
 
 * ``.npy`` — float64 array of shape ``(N, 2)``: column 0 = Harp timestamp (s, from
   the camera CSV), column 1 = normalized luminance in [0, 1].
@@ -71,6 +71,14 @@ def main() -> None:
     p.add_argument("--high-percentile", type=float,
                    default=luminance.DEFAULT_HIGH_PERCENTILE,
                    help="Percentile mapped to 1 (relative scaling).")
+    p.add_argument("--start-hour", type=float,
+                   default=float(os.environ["START_HOUR"]) if os.environ.get("START_HOUR") else None,
+                   help="Only use data from this many hours after the experiment start "
+                        "(first frame) onward. Chunks are 1 h long, so whole chunks are "
+                        "selected and the result is then trimmed exactly.")
+    p.add_argument("--end-hour", type=float,
+                   default=float(os.environ["END_HOUR"]) if os.environ.get("END_HOUR") else None,
+                   help="Only use data before this many hours after the experiment start.")
     p.add_argument("--anonymous-s3", action=argparse.BooleanOptionalAction,
                    default=_env_bool("ANONYMOUS_S3", True),
                    help="Access S3 with unsigned requests.")
@@ -104,6 +112,10 @@ def main() -> None:
     p.add_argument("--gap-seconds", type=float, default=None,
                    help="Spacing (s) above which samples count as a gap "
                         "(default: 10x the median spacing).")
+    p.add_argument("--light-cycle", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="Fit the light/dark-cycle model; adds the light-state plot "
+                        "(the default plot), light-state .npy and ramp plots (default on).")
     p.add_argument("--show", action="store_true",
                    help="Also display the plot in a window (it is always saved).")
     args = p.parse_args()
@@ -130,6 +142,8 @@ def main() -> None:
         low=args.low_percentile,
         high=args.high_percentile,
         scaling=args.scaling,
+        start_hour=args.start_hour,
+        end_hour=args.end_hour,
         sample_hz=args.sample_hz,
         mode=args.mode,
         n_workers=args.workers,
@@ -138,9 +152,9 @@ def main() -> None:
         decode_threads=args.decode_threads,
     )
 
-    stem = f"{session}_{args.camera}_luminance"
+    stem = f"{session}_luminance"
     out = luminance.save_outputs(df, save_dir, stem, args.output_format, args.show,
-                                args.shade_gaps, args.gap_seconds)
+                                args.shade_gaps, args.gap_seconds, args.light_cycle)
     print(f"Saved {len(df):,} samples -> " + ", ".join(str(v) for v in out.values()))
 
 

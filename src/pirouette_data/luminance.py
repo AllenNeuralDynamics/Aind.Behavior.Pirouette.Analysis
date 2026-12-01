@@ -654,6 +654,32 @@ def select_shard(keys: Sequence[str], shard_index: int, num_shards: int) -> list
     return list(keys[bounds[shard_index] : bounds[shard_index + 1]])
 
 
+CHUNK_HOURS = 1.0  # nominal length of one video chunk
+
+
+def select_keys_by_hours(
+    keys: Sequence[str], start_hour: float | None = None, end_hour: float | None = None
+) -> list[str]:
+    """Chunks that can overlap ``[start_hour, end_hour)`` (hours since experiment start).
+
+    *keys* must be the full chronological list of the session (see
+    :func:`ingestion.list_camera_csv_keys`): hours are measured from the filename
+    time of the first chunk. The experiment starts somewhere inside that first chunk
+    and chunks are about :data:`CHUNK_HOURS` long, so up to one extra chunk is kept
+    at each end; :func:`combine_chunk_tables` then trims exactly.
+    """
+    keys = list(keys)
+    if (start_hour is None and end_hour is None) or not keys:
+        return keys
+    dts = [ingestion.parse_camera_and_timestamp(Path(k).name)[2] for k in keys]
+    rel = [(d - dts[0]).total_seconds() / 3600.0 for d in dts]
+    return [
+        k for k, r in zip(keys, rel)
+        if (start_hour is None or r + CHUNK_HOURS > start_hour)
+        and (end_hour is None or r - CHUNK_HOURS < end_hour)
+    ]
+
+
 def process_chunks(
     s3_video_uri: str,
     camera: str,
@@ -761,6 +787,7 @@ def save_chunk_result(
     camera: str,
     sample_hz: float,
     mode: str,
+    start_harp: float | None = None,
 ) -> Path:
     """Write one chunk's sampled luminance + Harp timestamps to ``save_dir``.
 
@@ -778,6 +805,9 @@ def save_chunk_result(
         Session name (e.g. ``854393_2026-08-28_20-34-08``) and camera name.
     sample_hz, mode:
         Sampling parameters used.
+    start_harp:
+        Experiment start (Harp seconds), stored so the merge step can measure hours
+        since the start even when the first chunk is not among the files.
 
     Returns
     -------
@@ -800,6 +830,7 @@ def save_chunk_result(
         camera=camera,
         sample_hz=float(sample_hz),
         mode=mode,
+        start_harp=np.nan if start_harp is None else float(start_harp),
     )
     return path
 
@@ -813,7 +844,8 @@ def load_chunk_results(paths: Sequence[str | Path]) -> tuple[list[pd.DataFrame],
         One table per file (``source_file``, ``frame``, ``harp_time``,
         ``luminance``).
     meta : dict
-        ``session``, ``camera``, ``sample_hz`` and ``mode`` from the first file.
+        ``session``, ``camera``, ``sample_hz``, ``mode`` and ``start_harp`` (``None``
+        if not stored) from the first file.
     """
     tables, meta = [], {}
     for path in paths:
@@ -824,6 +856,11 @@ def load_chunk_results(paths: Sequence[str | Path]) -> tuple[list[pd.DataFrame],
                     "camera": str(z["camera"]),
                     "sample_hz": float(z["sample_hz"]),
                     "mode": str(z["mode"]),
+                    "start_harp": (
+                        float(z["start_harp"])
+                        if "start_harp" in z.files and np.isfinite(z["start_harp"])
+                        else None
+                    ),
                 }
             tables.append(
                 pd.DataFrame(
@@ -848,6 +885,8 @@ def combine_chunk_tables(
     tz: str = ingestion.DEFAULT_TIMEZONE,
     start_harp: float | None = None,
     scaling: str = DEFAULT_SCALING,
+    start_hour: float | None = None,
+    end_hour: float | None = None,
 ) -> pd.DataFrame:
     """Concatenate chunk tables and apply the whole-session normalization.
 
@@ -870,6 +909,11 @@ def combine_chunk_tables(
         Experiment start (Harp seconds) for ``time_since_start``. Defaults to the
         earliest Harp time present, which is the experiment start when the first
         chunk is included.
+    start_hour, end_hour:
+        Keep only samples with ``start_hour <= time_since_start / 3600 < end_hour``
+        (hours since the experiment start). The trim happens before the scaling, so
+        the min-max / percentiles refer to this window only. Pass *start_harp* when
+        the first chunk is not included.
 
     Returns
     -------
@@ -887,6 +931,13 @@ def combine_chunk_tables(
     if start_harp is None:
         start_harp = float(df["harp_time"].min())
     df["time_since_start"] = df["harp_time"] - start_harp
+    if start_hour is not None:
+        df = df[df["time_since_start"] >= start_hour * 3600.0]
+    if end_hour is not None:
+        df = df[df["time_since_start"] < end_hour * 3600.0]
+    df = df.reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"No samples between hours {start_hour} and {end_hour}.")
     df["datetime_pacific"] = ingestion.harp_to_datetime(df["harp_time"], tz=tz)
     df["luminance_2f"], df["luminance_norm"] = normalized_luminance(
         df["luminance"].to_numpy(), low, high, scaling
@@ -922,6 +973,8 @@ def build_luminance_dataset(
     decode_threads: int = 1,
     progress: Callable[..., object] = tqdm,
     scaling: str = DEFAULT_SCALING,
+    start_hour: float | None = None,
+    end_hour: float | None = None,
 ) -> pd.DataFrame:
     """Sampled, normalized luminance for every video chunk, in one process.
 
@@ -952,6 +1005,9 @@ def build_luminance_dataset(
         Timezone for ``datetime_pacific``.
     n_workers, max_decodes, io_threads, decode_threads, progress:
         See :func:`process_chunks`.
+    start_hour, end_hour:
+        Restrict to hours since the experiment start (see
+        :func:`select_keys_by_hours`); the scaling then refers to that window only.
 
     Returns
     -------
@@ -969,6 +1025,9 @@ def build_luminance_dataset(
         raise FileNotFoundError(
             f"No CSV files found for camera '{camera}' under {s3_video_uri!r}."
         )
+    csv_keys = select_keys_by_hours(csv_keys, start_hour, end_hour)
+    if not csv_keys:
+        raise FileNotFoundError(f"No chunks between hours {start_hour} and {end_hour}.")
     if max_files is not None:
         csv_keys = csv_keys[:max_files]
     start_harp = ingestion.get_experiment_start_harp(
@@ -981,7 +1040,7 @@ def build_luminance_dataset(
             n_workers, max_decodes, io_threads, decode_threads, progress,
         )
     ]
-    return combine_chunk_tables(parts, low, high, tz, start_harp, scaling)
+    return combine_chunk_tables(parts, low, high, tz, start_harp, scaling, start_hour, end_hour)
 
 
 # ---------------------------------------------------------------------------
@@ -1057,13 +1116,18 @@ def save_outputs(
     show: bool = False,
     shade_gaps: bool = True,
     gap_seconds: float | None = None,
+    light_cycle: bool = True,
 ) -> dict[str, Path]:
     """Write the ``.npy``, plot and full table for a combined luminance table.
 
     * ``<stem>.npy`` — float64 ``(N, 2)``: column 0 Harp time (s), column 1
       normalized luminance. float64 is required: Harp seconds are ~3.9e9, which
       float32 cannot resolve to sub-second precision.
-    * ``<stem>.png`` — black trace vs. Pacific time.
+    * ``<stem>.png`` — luminance (top) and the model light/dark state (bottom)
+      when *light_cycle* is on (default; see :mod:`pirouette_data.light_cycle_adaptive`),
+      otherwise just the black luminance trace vs. Pacific time.
+    * with *light_cycle*: ``<stem>_light_state.npy`` (Harp time, light state,
+      binary light_on), the per-ramp plots, ramp table and fit parameters.
     * ``<stem>.parquet`` / ``.csv`` — every column.
 
     Parameters
@@ -1080,6 +1144,10 @@ def save_outputs(
         Also display the plot.
     shade_gaps, gap_seconds:
         Shade recording gaps gray in the plot; see :func:`plot_luminance`.
+    light_cycle:
+        Also fit the adaptive light-cycle model and write its outputs (replaces the
+        luminance-only plot). If the fit fails (e.g. too little data) a warning is
+        printed and the luminance-only plot is kept.
 
     Returns
     -------
@@ -1098,4 +1166,15 @@ def save_outputs(
     png = save_dir / f"{stem}.png"
     plot_luminance(df, png, show=show, shade_gaps=shade_gaps,
                    gap_seconds=gap_seconds)
-    return {"npy": npy, "table": table, "png": png}
+    out = {"npy": npy, "table": table, "png": png}
+    if light_cycle:
+        from pirouette_data import light_cycle_adaptive as lca
+
+        try:
+            res = lca.save_light_cycle_outputs(df, save_dir, stem, show=show)
+        except Exception as exc:  # keep the plain luminance outputs if the fit fails
+            print(f"WARNING: light-cycle fit failed ({exc!r}); kept the luminance-only plot.")
+        else:
+            print(lca.describe(res["fit"]))
+            out.update({k: v for k, v in res.items() if k != "fit"})
+    return out
