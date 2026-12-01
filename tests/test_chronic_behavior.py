@@ -1,4 +1,4 @@
-"""pirouette_data.chronic_behavior: epoch, shards, table format, generic collection."""
+"""pirouette_data.chronic_behavior: epoch, segments, table format, collector steps."""
 
 import json
 
@@ -52,15 +52,15 @@ def test_in_ephys_and_sort_time():
     assert ep.sort_time(t)[1] == 0.0
 
 
-def test_shard_windows_whole_hours():
+def test_segment_windows_whole_hours():
     ep = _epoch()
-    windows = cb.shard_windows(ep, 1)
+    windows = cb.segment_windows(ep, 1)
     first_hour = np.floor(T0 / 3600) * 3600
     assert windows[0][0] == first_hour
     assert windows[-1][1] == ep.clock_end_s
     assert all(b == c for (_, b), (c, _) in zip(windows[:-1], windows[1:]))
     with pytest.raises(ValueError):
-        cb.shard_windows(ep, 1.5)
+        cb.segment_windows(ep, 1.5)
 
 
 def test_files_in_window():
@@ -84,34 +84,53 @@ def test_envelope_matches_groupby():
     assert np.allclose(hi[g.max().index], g.max().to_numpy())
 
 
-def test_generic_collect_roundtrip(tmp_path):
-    """Two parts of an unregistered modality -> one parquet + npy, same rows."""
-    ep = _epoch()
+def _write_speed_segments(data, ep):
+    """Two segment parts of an unregistered modality "speed", written out of order."""
     cols = cb.TIME_COLUMNS + (cb.Column("speed_m_s", "float32", "Speed", "m/s", "test"),)
-    data = tmp_path / "data"
     folder = data / "speed"
     parts = []
-    for i, (a, b) in enumerate([(0.0, 4.0), (3605.0, 3609.0)]):
+    for i, (a, b) in [(1, (3605.0, 3609.0)), (0, (0.0, 4.0))]:
         h = T0 + np.linspace(a, b, 40)
         df = pd.DataFrame({"harp_time_s": h, "sort_time_s": ep.sort_time(h), "in_ephys": ep.in_ephys(h),
                            "speed_m_s": np.arange(40, dtype="float32") + i})
-        cb.write_part(df, folder / f"s_speed_shard{i:04d}.parquet", cols, ep, "speed")
-        parts.append(df)
-    job = {"session_name": "s", "num_shards": 2, "modalities": {}, "epoch": ep.to_dict()}
-    for i in range(2):
-        (data / f"{cb.JOB_PREFIX}s_shard{i:04d}.json").write_text(json.dumps({**job, "shard_index": i}))
+        cb.write_part(df, folder / f"{cb.part_name('s', 'speed', i)}{cb.PART_SUFFIX}", cols, ep, "speed")
+        parts.append((i, df))
+    (folder / f"{cb.part_name('s', 'speed', 2)}{cb.EMPTY_SUFFIX}").write_text("empty\n")
+    job = {"session_name": "s", "num_segments": 3, "modalities": {}, "epoch": ep.to_dict()}
+    for i in range(3):
+        (data / f"{cb.JOB_PREFIX}s_segment{i:04d}.json").write_text(json.dumps({**job, "segment_index": i}))
+    expected = pd.concat([df for _, df in sorted(parts, key=lambda p: p[0])], ignore_index=True)
+    return cols, expected
 
-    out = tmp_path / "results"
-    summary = cb.collect(data, out)
-    assert summary[("s", "speed")]["rows"] == 80
-    table = pd.read_parquet(out / "s" / "speed" / "s_speed.parquet")
-    arr = np.load(out / "s" / "speed" / "s_speed.npy")
-    expected = pd.concat(parts, ignore_index=True)
-    assert list(table.columns) == [c.name for c in cols] == list(arr.dtype.names)
-    for c in table.columns:
-        assert np.array_equal(table[c].to_numpy(), expected[c].to_numpy())
+
+def test_collector_steps_generic_modality(tmp_path):
+    """Segment parts -> concatenated parquet + npy (segment order) -> generic plot."""
+    ep = _epoch()
+    data = tmp_path / "data"
+    cols, expected = _write_speed_segments(data, ep)
+
+    jobs = cb.load_segment_jobs(data)
+    assert list(jobs) == ["s"] and [j["segment_index"] for j in jobs["s"]] == [0, 1, 2]
+    folders = cb.modality_folders(data)
+    assert list(folders) == ["speed"]
+    parts, empty = cb.segment_parts(folders["speed"], "s", "speed")
+    assert [cb.segment_index_of(p.name) for p in parts] == [0, 1] and len(empty) == 1
+
+    out = tmp_path / "results" / "s" / "speed"
+    table = cb.concatenate_segments(parts, out / "s_speed", ep)
+    modality = cb.modality("speed")
+    assert type(modality) is cb.Modality
+    table = modality.finalize(table, ep, {}, out)
+    info = modality.plot(table, ep, out / "s_speed.png", {})
+
+    assert table.rows == 80
+    df = pd.read_parquet(out / "s_speed.parquet")
+    arr = np.load(out / "s_speed.npy")
+    assert list(df.columns) == [c.name for c in cols] == list(arr.dtype.names)
+    for c in df.columns:
+        assert np.array_equal(df[c].to_numpy(), expected[c].to_numpy())
         assert np.array_equal(arr[c], expected[c].to_numpy())
-    meta = pq.read_schema(out / "s" / "speed" / "s_speed.parquet").metadata
+    meta = pq.read_schema(out / "s_speed.parquet").metadata
     assert json.loads(meta[b"pirouette:columns"])["speed_m_s"]["unit"] == "m/s"
-    assert (out / "s" / "speed" / "s_speed.png").is_file()
-    assert json.loads((out / "s" / "epoch.json").read_text())["clock_start_s"] == T0
+    assert (out / "s_speed.png").is_file()
+    assert info["gaps"] >= 1  # the hour between the two segments, and the epoch ends

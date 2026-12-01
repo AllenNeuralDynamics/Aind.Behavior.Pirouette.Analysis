@@ -3,21 +3,24 @@
 Pipeline (Code Ocean)::
 
     chronic job dispatch -> timestamp alignment -> chronic behavior dispatch
-        -> chronic behavior (one instance per shard, flatten) -> chronic behavior collector
+        -> chronic behavior (one instance per segment, flatten) -> chronic behavior collector
 
 * **Epoch.** The sort's span on the Harp clock, from the timestamp alignment's
   ``timestamps_<recording>.json``: from the Harp time of the sort's first ephys
   sample (``clock_start_s``) to just after its last (end exclusive), plus the
   ephys gaps and filler inside it. Every behavior sample is kept or dropped by its
   Harp time against these bounds, and timed from the same origin as the spikes.
-* **Shards.** The behavior files are hourly (``<Name>_<YYYY-MM-DDTHH-MM-SS>``, the
-  Harp hour in UTC); each file's samples lie within its hour. Shards are blocks of
-  whole hours, so each file belongs to exactly one shard, by the hour in its name.
-  Samples are only cropped at the two ends of the epoch.
-* **Modalities.** Each one computes its rows for a shard (the core capsule) and
-  concatenates the shards (the collector). The collector handles every modality
-  folder it finds: registered ones by their own method, any other with the
-  generic concatenation.
+* **Segments.** The behavior files are hourly (``<Name>_<YYYY-MM-DDTHH-MM-SS>``,
+  the Harp hour in UTC); each file's samples lie within its hour. Segments are
+  blocks of whole hours, so each file belongs to exactly one segment, by the hour
+  in its name. Samples are only cropped at the two ends of the epoch.
+* **Modalities.** The chronic behavior capsule computes each modality's rows for
+  one segment (:meth:`Modality.compute_segment`). The collector, per modality:
+  lists the segment parts in segment order (:func:`segment_parts`), concatenates
+  them (:func:`concatenate_segments`), applies the modality's own step to the
+  whole table (:meth:`Modality.finalize`; luminance: normalization and the light
+  state) and plots it (:meth:`Modality.plot`). A folder of parts with no
+  registered modality gets the generic steps: no finalize, an envelope plot.
 
 Table format (every modality, parquet and npy alike)
 ----------------------------------------------------
@@ -49,7 +52,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -58,8 +60,9 @@ FORMAT_VERSION = 1
 HARP_EPOCH = datetime(1904, 1, 1)
 SECONDS_PER_HOUR = 3600.0
 
-#: Behavior job json written by the dispatch (one per shard); the core copies it
-#: to its results so the collector has every shard's parameters and epoch.
+#: Behavior job json written by the dispatch (one per segment); the chronic
+#: behavior capsule copies it to its results so the collector has every
+#: segment's parameters and epoch.
 JOB_PREFIX = "behavior_job_"
 PART_SUFFIX = ".parquet"
 EMPTY_SUFFIX = "_EMPTY.txt"
@@ -71,7 +74,7 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class Column:
     name: str
-    dtype: str  # numpy dtype string
+    dtype: str  # numpy dtype string, or "str"
     label: str
     unit: str
     description: str
@@ -126,6 +129,10 @@ class Epoch:
             in_gap = (i >= 0) & (harp_s < bounds[np.clip(i, 0, None), 1])
             inside &= ~in_gap
         return inside
+
+    def invalid_sort_time(self) -> list[tuple[float, float]]:
+        """The ephys gaps and filler, in sort time."""
+        return [(a - self.clock_start_s, b - self.clock_start_s) for a, b in self.invalid_intervals_s]
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -189,16 +196,16 @@ def epoch_from_alignment(ts: dict, session_name: str, session_s3_path: str, sour
     )
 
 
-# ── Shards: blocks of whole Harp hours ───────────────────────────────────────
-def shard_windows(epoch: Epoch, shard_hours: int) -> list[tuple[float, float]]:
-    """[(files_from_s, files_to_s)): the files whose hour starts in each block.
+# ── Segments: blocks of whole Harp hours ─────────────────────────────────────
+def segment_windows(epoch: Epoch, segment_hours: int) -> list[tuple[float, float]]:
+    """[(files_from_s, files_to_s)): the files whose hour starts in each segment.
 
-    The first block starts at the Harp hour containing the epoch start, the last
-    ends at the epoch end.
+    The first segment starts at the Harp hour containing the epoch start, the
+    last ends at the epoch end.
     """
-    if shard_hours < 1 or int(shard_hours) != shard_hours:
-        raise ValueError(f"shard_hours must be a whole number >= 1, got {shard_hours}")
-    step = shard_hours * SECONDS_PER_HOUR
+    if segment_hours < 1 or int(segment_hours) != segment_hours:
+        raise ValueError(f"segment_hours must be a whole number >= 1, got {segment_hours}")
+    step = segment_hours * SECONDS_PER_HOUR
     first = math.floor(epoch.clock_start_s / SECONDS_PER_HOUR) * SECONDS_PER_HOUR
     edges = list(np.arange(first, epoch.clock_end_s, step)) + [epoch.clock_end_s]
     return [(float(a), float(b)) for a, b in zip(edges[:-1], edges[1:]) if b > a]
@@ -227,7 +234,17 @@ def files_in_window(sources, window: tuple[float, float]) -> list[str]:
     return sorted(picked, key=lambda s: file_hour_harp_s(str(s)))
 
 
-# ── Writing tables ───────────────────────────────────────────────────────────
+def part_name(session_name: str, modality: str, segment_index: int) -> str:
+    """``<session>_<modality>_segment<NNNN>``: one segment's part file, no extension."""
+    return f"{session_name}_{modality}_segment{segment_index:04d}"
+
+
+def segment_index_of(name: str) -> int:
+    m = re.search(r"_segment(\d+)", name)
+    return int(m.group(1)) if m else -1
+
+
+# ── Tables: parquet + structured npy ─────────────────────────────────────────
 def _schema(columns, metadata: dict):
     import pyarrow as pa
 
@@ -253,8 +270,32 @@ def table_metadata(columns, epoch: Epoch, modality: str, extra: dict | None = No
     return meta
 
 
+def read_metadata(parquet_path: Path) -> dict:
+    """The ``pirouette:*`` schema metadata of a part or table."""
+    import pyarrow.parquet as pq
+
+    raw = pq.read_schema(parquet_path).metadata or {}
+    return {k.decode(): json.loads(v) for k, v in raw.items() if k.startswith(b"pirouette:")}
+
+
+def columns_of(parquet_path: Path) -> list[Column]:
+    """The columns of a part or table, from its schema and metadata."""
+    import pyarrow.parquet as pq
+
+    schema = pq.read_schema(parquet_path)
+    meta = read_metadata(parquet_path).get("pirouette:columns", {})
+    return [Column(n, meta.get(n, {}).get("dtype") or _arrow_dtype(schema.field(n).type),
+                   meta.get(n, {}).get("label", n), meta.get(n, {}).get("unit", ""),
+                   meta.get(n, {}).get("description", "")) for n in schema.names]
+
+
+def _arrow_dtype(t) -> str:
+    return {"double": "float64", "float": "float32", "bool": "bool", "int64": "int64", "int8": "int8",
+            "string": "str", "large_string": "str"}.get(str(t), "float64")
+
+
 def write_part(df: pd.DataFrame, path: Path, columns, epoch: Epoch, modality: str, extra=None) -> Path:
-    """One shard's rows as parquet (the collector concatenates these)."""
+    """One segment's rows as parquet (the collector concatenates these)."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -265,11 +306,34 @@ def write_part(df: pd.DataFrame, path: Path, columns, epoch: Epoch, modality: st
     return path
 
 
-class TableWriter:
-    """Final parquet + structured npy of one modality, written part by part.
+@dataclass
+class Table:
+    """A finished modality table: its parquet and npy, same rows and columns."""
 
-    The npy is preallocated (``num_rows`` known from the parts' metadata), so
-    tables larger than memory are written without concatenating them.
+    parquet_path: Path
+    npy_path: Path
+    rows: int
+    columns: list
+
+    def read(self, columns=None) -> pd.DataFrame:
+        return pd.read_parquet(self.parquet_path, columns=columns)
+
+    def iter_blocks(self, columns, rows_per_block: int = 5_000_000):
+        """The table in blocks of rows, in order (memory holds one block)."""
+        import pyarrow.parquet as pq
+
+        for batch in pq.ParquetFile(self.parquet_path).iter_batches(rows_per_block, columns=columns):
+            yield batch.to_pandas()
+
+    def metadata(self) -> dict:
+        return read_metadata(self.parquet_path)
+
+
+class TableWriter:
+    """Final parquet + structured npy, written block by block.
+
+    The npy is preallocated (``num_rows`` known in advance), so tables larger
+    than memory are written without ever holding them whole.
     """
 
     def __init__(self, stem: Path, columns, num_rows: int, metadata: dict):
@@ -294,30 +358,91 @@ class TableWriter:
             self._npy[c.name][self.rows: self.rows + n] = df[c.name].to_numpy()
         self.rows += n
 
-    def close(self) -> None:
+    def close(self) -> Table:
         self._pq.close()
         self._npy.flush()
         del self._npy
+        return Table(self.parquet_path, self.npy_path, self.rows, self.columns)
 
 
-def read_parts(folder: Path):
-    """Part files of one modality folder, in shard order, with their row counts."""
+def write_table(df: pd.DataFrame, stem: Path, columns, metadata: dict) -> Table:
+    """A whole (small) table as parquet + npy at *stem*."""
+    writer = TableWriter(stem, columns, len(df), metadata)
+    writer.write(df)
+    return writer.close()
+
+
+# ── Collector steps ──────────────────────────────────────────────────────────
+def find_files(root: Path, pattern: str) -> list[Path]:
+    """Files matching *pattern* in root and one folder down."""
+    found = {}
+    for base in [root] + sorted(p for p in root.iterdir() if p.is_dir()):
+        for p in sorted(base.glob(pattern)):
+            if p.is_file():
+                found.setdefault(p.name, p)
+    return list(found.values())
+
+
+def load_segment_jobs(data_dir: Path) -> dict[str, list[dict]]:
+    """{session: [segment jobs, in segment order]} from the job copies in data_dir."""
+    jobs: dict[str, list[dict]] = {}
+    for p in find_files(data_dir, f"{JOB_PREFIX}*.json"):
+        job = json.loads(p.read_text())
+        jobs.setdefault(job["session_name"], []).append(job)
+    return {s: sorted(j, key=lambda job: job["segment_index"]) for s, j in jobs.items()}
+
+
+def modality_folders(data_dir: Path) -> dict[str, Path]:
+    """{modality: folder}: every folder (top level or one down) holding segment
+    parts or empty-segment markers. The folder name is the modality."""
+    folders = {}
+    for base in [data_dir] + sorted(p for p in data_dir.iterdir() if p.is_dir()):
+        for d in sorted(p for p in base.iterdir() if p.is_dir()):
+            if any(d.glob(f"*_segment*{PART_SUFFIX}")) or any(d.glob(f"*_segment*{EMPTY_SUFFIX}")):
+                folders.setdefault(d.name, d)
+    return folders
+
+
+def segment_parts(folder: Path, session_name: str, modality: str) -> tuple[list[Path], list[Path]]:
+    """(parts, empty-segment markers) of one session's modality, in segment order."""
+    prefix = f"{session_name}_{modality}_segment"
+    parts = sorted(folder.glob(f"{prefix}*{PART_SUFFIX}"), key=lambda p: segment_index_of(p.name))
+    empty = sorted(folder.glob(f"{prefix}*{EMPTY_SUFFIX}"), key=lambda p: segment_index_of(p.name))
+    return parts, empty
+
+
+def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch) -> Table:
+    """Segment parts, in segment order, into one parquet + npy at *stem*.
+
+    Segments are consecutive blocks of hours and each part is in time order, so
+    appending the parts in segment order gives the whole epoch in time order (a
+    part that starts before the previous one ended is sorted and reported). The
+    columns are the parts' own. Written one part at a time: memory holds one
+    segment.
+    """
     import pyarrow.parquet as pq
 
-    parts = sorted(folder.glob(f"*{PART_SUFFIX}"), key=lambda p: _shard_index(p.name))
-    return [(p, pq.ParquetFile(p).metadata.num_rows) for p in parts]
+    columns = columns_of(parts[0])
+    meta = read_metadata(parts[0])
+    meta["pirouette:epoch"] = epoch.to_dict()
+    info = {k: v for k, v in meta.get("pirouette:info", {}).items() if k != "files"}  # files: one segment's
+    meta["pirouette:info"] = {**info, "num_segments_with_data": len(parts)}
+    total = sum(pq.ParquetFile(p).metadata.num_rows for p in parts)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    writer = TableWriter(stem, columns, total, meta)
+    last = -np.inf
+    for path in parts:
+        df = pd.read_parquet(path)
+        if len(df) and df["harp_time_s"].iloc[0] < last:
+            log.warning(f"\t{path.name} starts before the previous segment ends: sorted")
+            df = df.sort_values("harp_time_s", kind="stable")
+        writer.write(df)
+        if len(df):
+            last = df["harp_time_s"].iloc[-1]
+    return writer.close()
 
 
-def _shard_index(name: str) -> int:
-    m = re.search(r"_shard(\d+)", name)
-    return int(m.group(1)) if m else -1
-
-
-def part_name(epoch: Epoch, modality: str, shard_index: int) -> str:
-    return f"{epoch.session_name}_{modality}_shard{shard_index:04d}"
-
-
-# ── Plot helpers (x axis: sort time, seconds) ────────────────────────────────
+# ── Plots (x axis: sort time, seconds) ───────────────────────────────────────
 def _format_seconds_axis(ax, label="Sort time (s)"):
     from matplotlib.ticker import FuncFormatter
 
@@ -332,7 +457,7 @@ def _shade(ax, intervals, color, alpha=0.5, label=None):
 
 
 class Envelope:
-    """Per-pixel min and max of a time series: every sample drawn, at any length."""
+    """Per-pixel-column min and max of a time series: every sample drawn, at any length."""
 
     def __init__(self, t0: float, t1: float, num_pixels: int, channels):
         self.t0, self.span = t0, max(t1 - t0, 1e-9)
@@ -369,8 +494,7 @@ def _sample_gaps(t: np.ndarray, gap_s: float, prev_t: float | None):
     if not len(t):
         return [], prev_t
     tt = np.r_[prev_t, t] if prev_t is not None else t
-    d = np.diff(tt)
-    hit = np.flatnonzero(d > gap_s)
+    hit = np.flatnonzero(np.diff(tt) > gap_s)
     return [(float(tt[i]), float(tt[i + 1])) for i in hit], float(t[-1])
 
 
@@ -386,26 +510,114 @@ def _edge_gaps(first_t: float | None, last_t: float | None, duration_s: float, g
     return edges
 
 
-def _invalid_sort_time(epoch: Epoch):
-    return [(a - epoch.clock_start_s, b - epoch.clock_start_s) for a, b in epoch.invalid_intervals_s]
+def plot_envelope(table: Table, epoch: Epoch, path: Path, channels=None, title: str | None = None,
+                  day_night_strip: bool = False, gap_s: float = 1.0, num_pixels: int = 4000) -> dict:
+    """One panel per channel, every sample drawn, read from the finished table.
+
+    The x axis (sort time, 0 to the epoch's length) is cut into *num_pixels*
+    columns; each column shows the band from the lowest to the highest sample in
+    it. The table is read block by block, so this works at any length. Salmon: no
+    samples for more than *gap_s* (including before the first and after the last
+    sample); grey: the ephys gaps and filler. Returns the sample gaps found.
+    """
+    import matplotlib.pyplot as plt
+
+    colinfo = {c.name: c for c in table.columns}
+    if channels is None:
+        skip = {c.name for c in TIME_COLUMNS}
+        channels = [c.name for c in table.columns if c.name not in skip and c.dtype not in ("str", "bool")]
+
+    # 1. One pass over the table: per-column min / max, and the sample gaps
+    env = Envelope(0.0, epoch.duration_s, num_pixels, channels)
+    gaps, first_t, prev_t = [], None, None
+    for block in table.iter_blocks(["sort_time_s", *channels]):
+        t = block["sort_time_s"].to_numpy()
+        if first_t is None and len(t):
+            first_t = float(t[0])
+        env.add(t, {c: block[c].to_numpy() for c in channels})
+        new_gaps, prev_t = _sample_gaps(t, gap_s, prev_t)
+        gaps += new_gaps
+    gaps += _edge_gaps(first_t, prev_t, epoch.duration_s, gap_s)
+
+    # 2. The figure: optional day/night strip, then one panel per channel
+    n = len(channels) + (1 if day_night_strip else 0)
+    ratios = ([0.2] if day_night_strip else []) + [1] * len(channels)
+    fig, axes = plt.subplots(n, 1, sharex=True, figsize=(16, 2.0 + 1.8 * len(channels)),
+                             gridspec_kw={"height_ratios": ratios}, constrained_layout=True)
+    axes = np.atleast_1d(axes)
+    panels = axes[1:] if day_night_strip else axes
+    if day_night_strip:
+        _day_night_strip(axes[0], epoch)
+    axes[0].set_title(title or f"{epoch.session_name}: {table.parquet_path.stem}")
+    x = env.x()
+    for ax, c in zip(panels, channels):
+        _shade(ax, gaps, "salmon", label="No samples")
+        _shade(ax, epoch.invalid_sort_time(), "0.75", alpha=0.6, label="Ephys gap / filler")
+        lo, hi = env.band(c)
+        ax.fill_between(x, lo, hi, color="black", lw=0, step="mid")
+        info = colinfo.get(c)
+        unit = f"\n({info.unit})" if info and info.unit else ""
+        ax.set_ylabel(f"{info.label if info else c}{unit}")
+        ax.spines[["top", "right"]].set_visible(False)
+    if gaps or epoch.invalid_intervals_s:
+        panels[0].legend(loc="upper right", frameon=False, fontsize=8)
+    panels[-1].set_xlim(0, epoch.duration_s)
+    _format_seconds_axis(panels[-1])
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+    return {"gaps": len(gaps), "gap_total_s": float(sum(b - a for a, b in gaps))}
+
+
+def _day_night_strip(ax, epoch: Epoch, dawn_h=6.0, dusk_h=20.0, ramp_h=0.5):
+    """Nominal lights on/off (Pacific time of day) above the panels."""
+    from pirouette_data.ingestion import harp_to_datetime
+
+    t = np.linspace(0, epoch.duration_s, 2000)
+    when = pd.DatetimeIndex(harp_to_datetime(pd.Series(epoch.clock_start_s + t)))
+    tod = np.asarray(when.hour + when.minute / 60 + when.second / 3600, dtype="float64")
+    day = np.clip((tod - dawn_h) / ramp_h, 0, 1) * np.clip(1 - (tod - dusk_h) / ramp_h, 0, 1)
+    rgb = day[:, None] * np.array([1.0, 0.88, 0.25]) + (1 - day[:, None]) * np.array([0.25, 0.25, 0.25])
+    ax.imshow(rgb[np.newaxis], aspect="auto", extent=[0, epoch.duration_s, 0, 1], origin="lower")
+    ax.set_yticks([])
+    ax.tick_params(bottom=False, labelbottom=False)
+    for s in ax.spines.values():
+        s.set_visible(False)
 
 
 # ── Modalities ───────────────────────────────────────────────────────────────
 class Modality:
-    """One behavior stream. Subclasses define the columns and the two steps."""
+    """One behavior stream.
+
+    * :meth:`compute_segment` (chronic behavior capsule): one segment's rows.
+    * :meth:`finalize` (collector): a step on the whole concatenated table;
+      none by default.
+    * :meth:`plot` (collector): the figure; by default one envelope panel per
+      numeric column (:func:`plot_envelope`).
+
+    ``Modality(name)`` is the generic modality, used for a folder of parts with
+    no registered modality.
+    """
 
     name = ""
     columns: tuple = ()
+
+    def __init__(self, name: str | None = None):
+        if name is not None:
+            self.name = name
 
     @property
     def all_columns(self):
         return TIME_COLUMNS + tuple(self.columns)
 
-    def compute_shard(self, job: dict, epoch: Epoch, out_dir: Path) -> Path | None:
-        raise NotImplementedError
+    def compute_segment(self, job: dict, epoch: Epoch, out_dir: Path) -> Path | None:
+        raise NotImplementedError(f"no segment computation for {self.name!r}")
 
-    def collect(self, folder: Path, epoch: Epoch, params: dict, out_dir: Path) -> dict:
-        return collect_generic(self.name, folder, epoch, out_dir, params)
+    def finalize(self, table: Table, epoch: Epoch, params: dict, out_dir: Path) -> Table:
+        return table
+
+    def plot(self, table: Table, epoch: Epoch, path: Path, params: dict) -> dict:
+        return plot_envelope(table, epoch, path, title=f"{epoch.session_name}: {self.name}",
+                             gap_s=float(params.get("gap_s", 1.0)))
 
     def finish_rows(self, df: pd.DataFrame, epoch: Epoch) -> pd.DataFrame:
         """Crop to the epoch, sort, and add the common time columns."""
@@ -428,8 +640,11 @@ class Acceleration(Modality):
         Column("acceleration_magnitude_m_s2", "float32", "Acceleration magnitude", "m/s^2",
                "sqrt(x^2 + y^2 + z^2)"),
     )
+    #: Plot panels, top to bottom
+    plot_channels = ("acceleration_magnitude_m_s2", "acceleration_x_m_s2", "acceleration_y_m_s2",
+                     "acceleration_z_m_s2")
 
-    def compute_shard(self, job, epoch, out_dir):
+    def compute_segment(self, job, epoch, out_dir):
         from pirouette_data.ingestion import get_s3_client
         from pirouette_data.kinematics import list_bno_chunks, read_bno_acceleration
 
@@ -455,16 +670,13 @@ class Acceleration(Modality):
         df = self.finish_rows(df, epoch)
         if df.empty:
             return None
-        path = out_dir / f"{part_name(epoch, self.name, job['shard_index'])}{PART_SUFFIX}"
+        path = out_dir / f"{part_name(epoch.session_name, self.name, job['segment_index'])}{PART_SUFFIX}"
         return write_part(df, path, self.all_columns, epoch, self.name, {"files": [str(s) for s in mine]})
 
-    def collect(self, folder, epoch, params, out_dir):
-        return collect_generic(
-            self.name, folder, epoch, out_dir, params,
-            channels=[c.name for c in self.columns[::-1]],  # magnitude on top
-            title="BNO055 acceleration (every sample)",
-            day_night_strip=True,
-        )
+    def plot(self, table, epoch, path, params):
+        return plot_envelope(table, epoch, path, channels=list(self.plot_channels),
+                             title=f"{epoch.session_name}: BNO055 acceleration (every sample)",
+                             day_night_strip=True, gap_s=float(params.get("gap_s", 1.0)))
 
 
 class Luminance(Modality):
@@ -472,13 +684,14 @@ class Luminance(Modality):
     adaptive light-state model fitted to it."""
 
     name = "luminance"
-    part_columns = (
+    columns = (
         Column("luminance_raw", "float64", "Raw luminance", "",
                "Mean pixel value / 255 of the sampled frame"),
         Column("video_file", "str", "Video file", "", "Video chunk the frame is from"),
         Column("video_frame", "int64", "Video frame", "", "Frame index in the video chunk"),
     )
-    final_columns = part_columns + (
+    #: Added by finalize, over the whole epoch
+    final_columns = (
         Column("luminance_2f", "float64", "Two-sample luminance", "",
                "Average of each sample and the one before it (raw units)"),
         Column("luminance_norm", "float64", "Normalized luminance", "",
@@ -488,11 +701,7 @@ class Luminance(Modality):
         Column("light_on", "int8", "Light on", "", "1 where light_state >= 0.5, else 0"),
     )
 
-    @property
-    def columns(self):
-        return self.part_columns
-
-    def compute_shard(self, job, epoch, out_dir):
+    def compute_segment(self, job, epoch, out_dir):
         from pirouette_data import ingestion, luminance
 
         p = {"camera": "TopCamera", "sample_hz": 0.25, "mode": "keyframe", "anonymous_s3": True,
@@ -521,43 +730,33 @@ class Luminance(Modality):
         df = self.finish_rows(df, epoch)
         if df.empty:
             return None
-        path = out_dir / f"{part_name(epoch, self.name, job['shard_index'])}{PART_SUFFIX}"
+        path = out_dir / f"{part_name(epoch.session_name, self.name, job['segment_index'])}{PART_SUFFIX}"
         info = {"camera": p["camera"], "sample_hz": p["sample_hz"], "mode": p["mode"]}
         return write_part(df, path, self.all_columns, epoch, self.name, info)
 
-    def collect(self, folder, epoch, params, out_dir):
-        from pirouette_data import ingestion, luminance
+    def finalize(self, table, epoch, params, out_dir):
+        """Over the whole epoch: the two-sample average, the scaling (default
+        min-max) and the adaptive light-state model. Rewrites the table with those
+        columns, and writes the light model's ramp plots, events and fit next to it."""
+        from pirouette_data import luminance
 
         p = {"scaling": luminance.DEFAULT_SCALING, "low_percentile": luminance.DEFAULT_LOW_PERCENTILE,
              "high_percentile": luminance.DEFAULT_HIGH_PERCENTILE, "light_cycle": True, **params}
-        parts = read_parts(folder)
-        df = pd.concat([pd.read_parquet(path) for path, _ in parts], ignore_index=True)
+        df = table.read()
         df = (df.drop_duplicates(["video_file", "video_frame"])
                 .sort_values("harp_time_s", kind="stable").reset_index(drop=True))
         df["luminance_2f"], df["luminance_norm"] = luminance.normalized_luminance(
             df["luminance_raw"].to_numpy(), p["low_percentile"], p["high_percentile"], p["scaling"])
         df["light_state"], df["light_on"] = np.nan, np.int8(0)
+        stem = table.parquet_path.parent / table.parquet_path.stem
+        notes = []
+        fitted = bool(p["light_cycle"]) and self._fit_light_cycle(df, stem, notes)
+        info = {**table.metadata().get("pirouette:info", {}), "scaling": p["scaling"],
+                "light_cycle": fitted, "notes": notes}
+        columns = TIME_COLUMNS + self.columns + self.final_columns
+        return write_table(df, stem, columns, table_metadata(columns, epoch, self.name, info))
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-        stem = out_dir / f"{epoch.session_name}_{self.name}"
-        notes, fit = [], None
-        if p["light_cycle"]:
-            fit = self._fit_light_cycle(df, stem, notes)
-        meta = table_metadata(self.all_final_columns, epoch, self.name,
-                              {"scaling": p["scaling"], "light_cycle": fit is not None, "notes": notes,
-                               "num_parts": len(parts)})
-        writer = TableWriter(stem, self.all_final_columns, len(df), meta)
-        writer.write(df)
-        writer.close()
-        self._plot(df, epoch, stem.parent / f"{stem.name}.png", fit is not None)
-        return {"rows": len(df), "parquet": writer.parquet_path.name, "npy": writer.npy_path.name,
-                "plot": f"{stem.name}.png", "light_cycle": fit is not None, "notes": notes}
-
-    @property
-    def all_final_columns(self):
-        return TIME_COLUMNS + self.final_columns
-
-    def _fit_light_cycle(self, df, stem, notes):
+    def _fit_light_cycle(self, df, stem, notes) -> bool:
         from pirouette_data import ingestion
         from pirouette_data import light_cycle_adaptive as lca
         from pirouette_data.light_cycle import save_light_cycle
@@ -572,7 +771,7 @@ class Luminance(Modality):
         except Exception as exc:  # too little data, e.g. a short test epoch
             notes.append(f"light-cycle fit failed: {exc}")
             log.warning(f"\tluminance: light-cycle fit failed ({exc}); light_state left NaN")
-            return None
+            return False
         # fit_adaptive_ramps keeps rows in time order (the table already is)
         state = ad.table["light_state"].to_numpy()
         df.loc[ok, "light_state"] = state
@@ -590,11 +789,16 @@ class Luminance(Modality):
         ad.events.to_csv(stem.parent / f"{stem.name}_ramp_events.csv", index=False)
         save_light_cycle(ad.base, stem.parent / f"{stem.name}_light_cycle.json")
         log.info("\t" + lca.describe(ad).replace("\n", "\n\t"))
-        return ad
+        return True
 
-    def _plot(self, df, epoch, path, has_state):
+    def plot(self, table, epoch, path, params):
+        """Normalized luminance (top) and the light state (bottom, if fitted): a
+        line through every sample, broken and shaded salmon where samples are more
+        than 10x the median spacing apart (and before the first / after the last
+        sample); the ephys gaps and filler grey."""
         import matplotlib.pyplot as plt
 
+        df = table.read(["sort_time_s", "luminance_norm", "light_state"])
         t = df["sort_time_s"].to_numpy()
         gap_s = 10 * float(np.median(np.diff(t))) if len(t) > 1 else np.inf
         gaps, _ = _sample_gaps(t, gap_s, None)
@@ -604,15 +808,15 @@ class Luminance(Modality):
         def line(v):
             return np.insert(t.astype(float), brk, np.nan), np.insert(np.asarray(v, float), brk, np.nan)
 
-        rows = 2 if has_state else 1
-        fig, axes = plt.subplots(rows, 1, figsize=(14, 3.6 * rows), sharex=True, squeeze=False)
-        axes = axes[:, 0]
+        has_state = bool(np.isfinite(df["light_state"]).any())
         panels = [("luminance_norm", "Normalized luminance")]
         if has_state:
             panels.append(("light_state", "Light state (1 = on, 0 = off)"))
+        fig, axes = plt.subplots(len(panels), 1, figsize=(14, 3.6 * len(panels)), sharex=True, squeeze=False)
+        axes = axes[:, 0]
         for ax, (col, ylabel) in zip(axes, panels):
             _shade(ax, gaps, "salmon", label="No luminance samples")
-            _shade(ax, _invalid_sort_time(epoch), "0.75", alpha=0.6, label="Ephys gap / filler")
+            _shade(ax, epoch.invalid_sort_time(), "0.75", alpha=0.6, label="Ephys gap / filler")
             ax.plot(*line(df[col]), color="black", lw=0.5)
             ax.set_ylabel(ylabel)
             ax.set_ylim(-0.05, 1.05)
@@ -625,140 +829,21 @@ class Luminance(Modality):
         fig.tight_layout()
         fig.savefig(path, dpi=150)
         plt.close(fig)
+        return {"gaps": len(gaps), "gap_total_s": float(sum(b - a for a, b in gaps))}
 
 
 MODALITIES: dict[str, Modality] = {m.name: m for m in (Acceleration(), Luminance())}
 
 
-# ── Generic concatenation (also used by acceleration) ───────────────────────
-def collect_generic(name, folder: Path, epoch: Epoch, out_dir: Path, params: dict,
-                    channels=None, title=None, day_night_strip=False,
-                    num_pixels: int = 4000) -> dict:
-    """Concatenate a modality's parts (in shard order) into the final parquet,
-    npy and plot, streaming: memory holds one part at a time.
-
-    The plot draws every sample: per pixel column, the band from the minimum to
-    the maximum of the samples in it. Columns plotted: *channels*, else every
-    numeric column after the time columns.
-    """
-    import pyarrow.parquet as pq
-
-    parts = read_parts(folder)
-    if not parts:
-        return {"rows": 0, "notes": ["no parts"]}
-    schema = pq.read_schema(parts[0][0])
-    meta = {k.decode(): json.loads(v) for k, v in (schema.metadata or {}).items() if k.startswith(b"pirouette:")}
-    colmeta = meta.get("pirouette:columns", {})
-    columns = [Column(n, colmeta.get(n, {}).get("dtype") or _arrow_dtype(schema.field(n).type),
-                      colmeta.get(n, {}).get("label", n), colmeta.get(n, {}).get("unit", ""),
-                      colmeta.get(n, {}).get("description", "")) for n in schema.names]
-    if channels is None:
-        skip = {c.name for c in TIME_COLUMNS}
-        channels = [c.name for c in columns if c.name not in skip and c.dtype not in ("str", "bool")]
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = out_dir / f"{epoch.session_name}_{name}"
-    total = sum(n for _, n in parts)
-    writer = TableWriter(stem, columns, total,
-                         {**meta, "pirouette:epoch": epoch.to_dict(),
-                          "pirouette:info": {**meta.get("pirouette:info", {}), "num_parts": len(parts)}})
-    env = Envelope(0.0, epoch.duration_s, num_pixels, channels)
-    gaps, prev_t, last, first_t = [], None, -np.inf, None
-    gap_s = float(params.get("gap_s", 1.0))
-    for path, _ in parts:
-        df = pd.read_parquet(path)
-        if len(df) and df["harp_time_s"].iloc[0] < last:
-            df = df.sort_values("harp_time_s", kind="stable")
-            log.warning(f"\t{name}: {path.name} overlaps the previous part in time")
-        writer.write(df)
-        t = df["sort_time_s"].to_numpy()
-        if first_t is None and len(t):
-            first_t = float(t[0])
-        env.add(t, {c: df[c].to_numpy() for c in channels})
-        new_gaps, prev_t = _sample_gaps(t, gap_s, prev_t)
-        gaps += new_gaps
-        last = df["harp_time_s"].iloc[-1] if len(df) else last
-    writer.close()
-    gaps += _edge_gaps(first_t, prev_t, epoch.duration_s, gap_s)
-    _plot_envelope(env, channels, {c.name: c for c in columns}, gaps, epoch,
-                   stem.parent / f"{stem.name}.png", title or f"{epoch.session_name}: {name}",
-                   day_night_strip)
-    return {"rows": writer.rows, "parquet": writer.parquet_path.name, "npy": writer.npy_path.name,
-            "plot": f"{stem.name}.png", "gaps": len(gaps),
-            "gap_total_s": float(sum(b - a for a, b in gaps))}
+def modality(name: str) -> Modality:
+    """The registered modality, or the generic one for an unknown folder name."""
+    return MODALITIES.get(name) or Modality(name)
 
 
-def _arrow_dtype(t) -> str:
-    s = str(t)
-    return {"double": "float64", "float": "float32", "bool": "bool", "int64": "int64", "int8": "int8",
-            "string": "str", "large_string": "str"}.get(s, "float64")
-
-
-def _plot_envelope(env: Envelope, channels, colinfo, gaps, epoch: Epoch, path: Path, title: str,
-                   day_night_strip: bool):
-    import matplotlib.pyplot as plt
-
-    n = len(channels) + (1 if day_night_strip else 0)
-    ratios = ([0.2] if day_night_strip else []) + [1] * len(channels)
-    fig, axes = plt.subplots(n, 1, sharex=True, figsize=(16, 2.0 + 1.8 * len(channels)),
-                             gridspec_kw={"height_ratios": ratios}, constrained_layout=True)
-    axes = np.atleast_1d(axes)
-    if day_night_strip:
-        _day_night_strip(axes[0], epoch)
-        axes[0].set_title(title)
-        panels = axes[1:]
-    else:
-        panels = axes
-        panels[0].set_title(title)
-    x = env.x()
-    for ax, c in zip(panels, channels):
-        _shade(ax, gaps, "salmon", label="No samples")
-        _shade(ax, _invalid_sort_time(epoch), "0.75", alpha=0.6, label="Ephys gap / filler")
-        lo, hi = env.band(c)
-        ax.fill_between(x, lo, hi, color="black", lw=0, step="mid")
-        info = colinfo.get(c)
-        label = info.label if info else c
-        unit = f"\n({info.unit})" if info and info.unit else ""
-        ax.set_ylabel(f"{label}{unit}")
-        ax.spines[["top", "right"]].set_visible(False)
-    if gaps or epoch.invalid_intervals_s:
-        panels[0].legend(loc="upper right", frameon=False, fontsize=8)
-    panels[-1].set_xlim(0, epoch.duration_s)
-    _format_seconds_axis(panels[-1])
-    fig.savefig(path, dpi=200)
-    plt.close(fig)
-
-
-def _day_night_strip(ax, epoch: Epoch, dawn_h=6.0, dusk_h=20.0, ramp_h=0.5):
-    """Nominal lights on/off (Pacific time of day) above the panels."""
-    from pirouette_data.ingestion import harp_to_datetime
-
-    t = np.linspace(0, epoch.duration_s, 2000)
-    when = pd.DatetimeIndex(harp_to_datetime(pd.Series(epoch.clock_start_s + t)))
-    tod = np.asarray(when.hour + when.minute / 60 + when.second / 3600, dtype="float64")
-    day = np.clip((tod - dawn_h) / ramp_h, 0, 1) * np.clip(1 - (tod - dusk_h) / ramp_h, 0, 1)
-    rgb = day[:, None] * np.array([1.0, 0.88, 0.25]) + (1 - day[:, None]) * np.array([0.25, 0.25, 0.25])
-    ax.imshow(rgb[np.newaxis], aspect="auto", extent=[0, epoch.duration_s, 0, 1], origin="lower")
-    ax.set_yticks([])
-    ax.tick_params(bottom=False, labelbottom=False)
-    for s in ax.spines.values():
-        s.set_visible(False)
-
-
-# ── Capsule entry points ─────────────────────────────────────────────────────
-def find_files(root: Path, pattern: str) -> list[Path]:
-    """Files matching *pattern* in root and one folder down."""
-    found = {}
-    for base in [root] + sorted(p for p in root.iterdir() if p.is_dir()):
-        for p in sorted(base.glob(pattern)):
-            if p.is_file():
-                found.setdefault(p.name, p)
-    return list(found.values())
-
-
-def dispatch(data_dir: Path, results_dir: Path, shard_hours: int, modalities: dict) -> list[Path]:
-    """Behavior job json per shard, from the chronic dispatch's ``job_*.json`` and
-    the timestamp alignment's ``timestamps_<recording>.json``.
+# ── Dispatch and chronic behavior capsule entry points ───────────────────────
+def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: dict) -> list[Path]:
+    """Behavior job json per segment, from the chronic dispatch's ``job_*.json``
+    and the timestamp alignment's ``timestamps_<recording>.json``.
 
     All shanks of a session share one epoch (the alignment computes the same
     mapping for them); a session whose shanks disagree raises.
@@ -793,91 +878,42 @@ def dispatch(data_dir: Path, results_dir: Path, shard_hours: int, modalities: di
     results_dir.mkdir(parents=True, exist_ok=True)
     written = []
     for epoch in epochs.values():
-        windows = shard_windows(epoch, shard_hours)
+        windows = segment_windows(epoch, segment_hours)
         log.info(f"{epoch.session_name}: {harp_iso(epoch.clock_start_s)} to {harp_iso(epoch.clock_end_s)} "
                  f"({epoch.duration_s / 3600:.2f} h clock, {len(epoch.invalid_intervals_s)} ephys gap/filler "
-                 f"interval(s)) -> {len(windows)} shard(s) of {shard_hours} h")
+                 f"interval(s)) -> {len(windows)} segment(s) of {segment_hours} h")
         for i, (a, b) in enumerate(windows):
             job = {"format_version": FORMAT_VERSION, "session_name": epoch.session_name,
-                   "shard_index": i, "num_shards": len(windows),
+                   "segment_index": i, "num_segments": len(windows), "segment_hours": segment_hours,
                    "files_from_harp_s": a, "files_to_harp_s": b,
                    "files_from_iso": harp_iso(a), "files_to_iso": harp_iso(b),
                    "modalities": modalities, "epoch": epoch.to_dict()}
-            path = results_dir / f"{JOB_PREFIX}{epoch.session_name}_shard{i:04d}.json"
+            path = results_dir / f"{JOB_PREFIX}{epoch.session_name}_segment{i:04d}.json"
             path.write_text(json.dumps(job, indent=2))
             written.append(path)
     return written
 
 
-def run_shard(data_dir: Path, results_dir: Path) -> dict:
+def run_segment(data_dir: Path, results_dir: Path) -> dict:
     """Compute every modality of the behavior job(s) found in data_dir."""
+    import pyarrow.parquet as pq
+
     summary = {}
     for job_path in find_files(data_dir, f"{JOB_PREFIX}*.json"):
         job = json.loads(job_path.read_text())
         epoch = Epoch.from_dict(job["epoch"])
-        tag = part_name(epoch, "{}", job["shard_index"])
         log.info(f"{job_path.name}: files from {job['files_from_iso']} to {job['files_to_iso']}")
-        # The collector reads every shard's job (parameters, epoch) from here
+        # The collector reads every segment's job (parameters, epoch) from here
         (results_dir / job_path.name).write_text(job_path.read_text())
         for name in job["modalities"]:
             out_dir = results_dir / name
             out_dir.mkdir(parents=True, exist_ok=True)
-            path = MODALITIES[name].compute_shard(job, epoch, out_dir)
+            path = MODALITIES[name].compute_segment(job, epoch, out_dir)
             if path is None:
-                marker = out_dir / f"{tag.format(name)}{EMPTY_SUFFIX}"
-                marker.write_text(f"No {name} samples in shard {job['shard_index']}\n")
+                marker = out_dir / f"{part_name(epoch.session_name, name, job['segment_index'])}{EMPTY_SUFFIX}"
+                marker.write_text(f"No {name} samples in segment {job['segment_index']}\n")
                 summary[(job_path.name, name)] = 0
             else:
-                import pyarrow.parquet as pq
-
                 summary[(job_path.name, name)] = pq.ParquetFile(path).metadata.num_rows
                 log.info(f"\t{name}: {summary[(job_path.name, name)]:,} rows -> {path.name}")
-    return summary
-
-
-def collect(data_dir: Path, results_dir: Path, params: dict | None = None) -> dict:
-    """Concatenate every modality folder found in data_dir (and one level down).
-
-    Registered modalities use their own collect; other folders holding parts
-    are concatenated generically. Parameters per modality come from the shard
-    jobs, overridden by *params* (``{modality: {...}}``).
-    """
-    params = params or {}
-    jobs = [json.loads(p.read_text()) for p in find_files(data_dir, f"{JOB_PREFIX}*.json")]
-    if not jobs:
-        return {}
-    sessions = {j["session_name"]: j for j in jobs}
-    folders = {}
-    for base in [data_dir] + sorted(p for p in data_dir.iterdir() if p.is_dir()):
-        for d in sorted(p for p in base.iterdir() if p.is_dir()):
-            if any(d.glob(f"*{PART_SUFFIX}")) or any(d.glob(f"*{EMPTY_SUFFIX}")):
-                folders.setdefault(d.name, []).append(d)
-    summary = {}
-    for session, job in sessions.items():
-        epoch = Epoch.from_dict(job["epoch"])
-        expected = job["num_shards"]
-        for name, dirs in folders.items():
-            folder = dirs[0]
-            parts = [p for p in folder.glob(f"{epoch.session_name}_{name}_shard*{PART_SUFFIX}")]
-            empty = [p for p in folder.glob(f"{epoch.session_name}_{name}_shard*{EMPTY_SUFFIX}")]
-            if len(parts) + len(empty) != expected:
-                log.warning(f"{session} {name}: {len(parts)} part(s) + {len(empty)} empty of "
-                            f"{expected} shard(s)")
-            mparams = {**job["modalities"].get(name, {}), **params.get(name, {})}
-            modality = MODALITIES.get(name)
-            log.info(f"{session}: collecting {name} ({len(parts)} part(s))"
-                     + ("" if modality else " (generic)"))
-            out_dir = results_dir / session / name
-            if not parts:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"NO_{name.upper()}_SAMPLES.txt").write_text(
-                    f"No {name} samples in any of the {expected} shard(s)\n")
-                summary[(session, name)] = {"rows": 0}
-                continue
-            if modality is not None:
-                summary[(session, name)] = modality.collect(folder, epoch, mparams, out_dir)
-            else:
-                summary[(session, name)] = collect_generic(name, folder, epoch, out_dir, mparams)
-        (results_dir / session).mkdir(parents=True, exist_ok=True)
-        (results_dir / session / "epoch.json").write_text(json.dumps(epoch.to_dict(), indent=2))
     return summary
