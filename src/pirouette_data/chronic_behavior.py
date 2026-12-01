@@ -1,0 +1,883 @@
+"""Behavior streams on the spike-sorting epoch, for the chronic behavior pipeline.
+
+Pipeline (Code Ocean)::
+
+    chronic job dispatch -> timestamp alignment -> chronic behavior dispatch
+        -> chronic behavior (one instance per shard, flatten) -> chronic behavior collector
+
+* **Epoch.** The sort's span on the Harp clock, from the timestamp alignment's
+  ``timestamps_<recording>.json``: from the Harp time of the sort's first ephys
+  sample (``clock_start_s``) to just after its last (end exclusive), plus the
+  ephys gaps and filler inside it. Every behavior sample is kept or dropped by its
+  Harp time against these bounds, and timed from the same origin as the spikes.
+* **Shards.** The behavior files are hourly (``<Name>_<YYYY-MM-DDTHH-MM-SS>``, the
+  Harp hour in UTC); each file's samples lie within its hour. Shards are blocks of
+  whole hours, so each file belongs to exactly one shard, by the hour in its name.
+  Samples are only cropped at the two ends of the epoch.
+* **Modalities.** Each one computes its rows for a shard (the core capsule) and
+  concatenates the shards (the collector). The collector handles every modality
+  folder it finds: registered ones by their own method, any other with the
+  generic concatenation.
+
+Table format (every modality, parquet and npy alike)
+----------------------------------------------------
+Rows are samples in time order. The first three columns are common:
+
+``harp_time_s`` (float64)
+    Harp time, seconds since 1904-01-01 UTC.
+``sort_time_s`` (float64)
+    Seconds since the sort's first ephys sample: ``harp_time_s - clock_start_s``.
+    This is the time base of a Phy export in clock ticks (``time_base`` kind
+    ``elapsed_ticks`` in ``params.py``): Phy time = ``spike_times / sample_rate``.
+``in_ephys`` (bool)
+    True where the ephys recording has samples (outside its gaps and filler).
+
+The modality's columns follow, named ``<quantity>_<unit>`` (``_m_s2`` = m/s^2,
+no suffix = unitless). The ``.npy`` is a structured array with the same fields
+(``np.load(path)["harp_time_s"]``); the parquet stores each column's label, unit
+and description in its schema metadata (key ``pirouette:columns``) along with the
+epoch (``pirouette:epoch``).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+
+FORMAT_VERSION = 1
+HARP_EPOCH = datetime(1904, 1, 1)
+SECONDS_PER_HOUR = 3600.0
+
+#: Behavior job json written by the dispatch (one per shard); the core copies it
+#: to its results so the collector has every shard's parameters and epoch.
+JOB_PREFIX = "behavior_job_"
+PART_SUFFIX = ".parquet"
+EMPTY_SUFFIX = "_EMPTY.txt"
+
+log = logging.getLogger(__name__)
+
+
+# ── Columns ──────────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class Column:
+    name: str
+    dtype: str  # numpy dtype string
+    label: str
+    unit: str
+    description: str
+
+
+TIME_COLUMNS = (
+    Column("harp_time_s", "float64", "Harp time", "s", "Harp clock, seconds since 1904-01-01 UTC"),
+    Column(
+        "sort_time_s", "float64", "Sort time", "s",
+        "Seconds since the sort's first ephys sample (harp_time_s - epoch clock_start_s); "
+        "Phy time (spike_times / sample_rate) of a Phy export in clock ticks",
+    ),
+    Column(
+        "in_ephys", "bool", "In ephys", "",
+        "True where the ephys recording has samples: outside its acquisition gaps and filler",
+    ),
+)
+
+
+def columns_metadata(columns) -> dict:
+    return {c.name: {"label": c.label, "unit": c.unit, "description": c.description, "dtype": c.dtype}
+            for c in columns}
+
+
+# ── Epoch ────────────────────────────────────────────────────────────────────
+@dataclass
+class Epoch:
+    """The sort's span on the Harp clock (end exclusive) and its ephys gaps."""
+
+    session_name: str
+    session_s3_path: str
+    sampling_frequency: float
+    clock_start_s: float
+    clock_end_s: float  # exclusive: one sample after the sort's last
+    invalid_intervals_s: list = field(default_factory=list)  # [[start, end), ...] Harp s
+    recording_names: list = field(default_factory=list)
+    source: str = ""
+
+    @property
+    def duration_s(self) -> float:
+        return self.clock_end_s - self.clock_start_s
+
+    def sort_time(self, harp_s) -> np.ndarray:
+        return np.asarray(harp_s, dtype="float64") - self.clock_start_s
+
+    def in_ephys(self, harp_s) -> np.ndarray:
+        harp_s = np.asarray(harp_s, dtype="float64")
+        inside = (harp_s >= self.clock_start_s) & (harp_s < self.clock_end_s)
+        if self.invalid_intervals_s:
+            bounds = np.asarray(self.invalid_intervals_s, dtype="float64")
+            i = np.searchsorted(bounds[:, 0], harp_s, side="right") - 1
+            in_gap = (i >= 0) & (harp_s < bounds[np.clip(i, 0, None), 1])
+            inside &= ~in_gap
+        return inside
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["clock_start_iso"] = harp_iso(self.clock_start_s)
+        d["clock_end_iso"] = harp_iso(self.clock_end_s)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Epoch":
+        keys = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in keys})
+
+
+def harp_iso(seconds: float) -> str:
+    return (HARP_EPOCH + pd.Timedelta(seconds=float(seconds))).isoformat()
+
+
+def _merge(intervals):
+    merged = []
+    for a, b in sorted(intervals):
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def epoch_from_alignment(ts: dict, session_name: str, session_s3_path: str, source: str = "") -> Epoch:
+    """Epoch from a timestamp alignment ``timestamps_<recording>.json``.
+
+    Gaps and filler become invalid intervals the same way the Phy export makes
+    them: a gap spans from one sample after its last frame to its next frame, a
+    filler region from its first to one sample after its last frame.
+    """
+    if not ts.get("has_timestamps"):
+        raise ValueError(f"{source or 'the timestamps file'} has no timestamps (the raw zarr has none)")
+    fs = float(ts["sampling_frequency"])
+    frames = np.asarray(ts["mapping"]["pipeline_frame"], dtype="float64")
+    clock = np.asarray(ts["mapping"]["clock_s"], dtype="float64")
+
+    def clock_at(f):
+        return float(np.interp(f, frames, clock))
+
+    invalid = []
+    for gap in ts.get("gaps", []):
+        p = gap["pipeline_frame"]
+        invalid.append([clock_at(p - 1) + 1 / fs, clock_at(p)])
+    for region in ts.get("filler_regions", []):
+        invalid.append([clock_at(region["pipeline_start"]), clock_at(region["pipeline_end"] - 1) + 1 / fs])
+    return Epoch(
+        session_name=session_name,
+        session_s3_path=session_s3_path.rstrip("/"),
+        sampling_frequency=fs,
+        clock_start_s=float(ts["clock_start_s"]),
+        clock_end_s=float(ts["clock_end_s"]) + 1 / fs,
+        invalid_intervals_s=_merge(invalid),
+        recording_names=[ts.get("recording_name", "")],
+        source=source,
+    )
+
+
+# ── Shards: blocks of whole Harp hours ───────────────────────────────────────
+def shard_windows(epoch: Epoch, shard_hours: int) -> list[tuple[float, float]]:
+    """[(files_from_s, files_to_s)): the files whose hour starts in each block.
+
+    The first block starts at the Harp hour containing the epoch start, the last
+    ends at the epoch end.
+    """
+    if shard_hours < 1 or int(shard_hours) != shard_hours:
+        raise ValueError(f"shard_hours must be a whole number >= 1, got {shard_hours}")
+    step = shard_hours * SECONDS_PER_HOUR
+    first = math.floor(epoch.clock_start_s / SECONDS_PER_HOUR) * SECONDS_PER_HOUR
+    edges = list(np.arange(first, epoch.clock_end_s, step)) + [epoch.clock_end_s]
+    return [(float(a), float(b)) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+
+_STAMP_RE = re.compile(r"_(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})\.[A-Za-z0-9]+$")
+
+
+def file_hour_harp_s(name: str) -> float | None:
+    """Harp seconds of the hour in an hourly file name (``None`` if absent)."""
+    match = _STAMP_RE.search(name)
+    if match is None:
+        return None
+    stamp = datetime.strptime(match.group(1), "%Y-%m-%dT%H-%M-%S")
+    return (stamp - HARP_EPOCH).total_seconds()
+
+
+def files_in_window(sources, window: tuple[float, float]) -> list[str]:
+    """Sources (names ending in ``_<hour>.<ext>``) whose hour starts in the window."""
+    lo, hi = window
+    picked = []
+    for s in sources:
+        t = file_hour_harp_s(str(s))
+        if t is not None and lo <= t < hi:
+            picked.append(s)
+    return sorted(picked, key=lambda s: file_hour_harp_s(str(s)))
+
+
+# ── Writing tables ───────────────────────────────────────────────────────────
+def _schema(columns, metadata: dict):
+    import pyarrow as pa
+
+    types = {"float64": pa.float64(), "float32": pa.float32(), "bool": pa.bool_(), "int64": pa.int64(),
+             "int8": pa.int8(), "str": pa.string()}
+    fields = [pa.field(c.name, types[c.dtype]) for c in columns]
+    return pa.schema(fields, metadata={k: json.dumps(v) for k, v in metadata.items()})
+
+
+def _npy_dtype(columns, str_width: int = 64):
+    return np.dtype([(c.name, f"U{str_width}" if c.dtype == "str" else c.dtype) for c in columns])
+
+
+def table_metadata(columns, epoch: Epoch, modality: str, extra: dict | None = None) -> dict:
+    meta = {
+        "pirouette:format_version": FORMAT_VERSION,
+        "pirouette:modality": modality,
+        "pirouette:columns": columns_metadata(columns),
+        "pirouette:epoch": epoch.to_dict(),
+    }
+    if extra:
+        meta["pirouette:info"] = extra
+    return meta
+
+
+def write_part(df: pd.DataFrame, path: Path, columns, epoch: Epoch, modality: str, extra=None) -> Path:
+    """One shard's rows as parquet (the collector concatenates these)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    schema = _schema(columns, table_metadata(columns, epoch, modality, extra))
+    table = pa.Table.from_pandas(df[[c.name for c in columns]], schema=schema, preserve_index=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    return path
+
+
+class TableWriter:
+    """Final parquet + structured npy of one modality, written part by part.
+
+    The npy is preallocated (``num_rows`` known from the parts' metadata), so
+    tables larger than memory are written without concatenating them.
+    """
+
+    def __init__(self, stem: Path, columns, num_rows: int, metadata: dict):
+        import pyarrow.parquet as pq
+
+        self.columns = list(columns)
+        self.parquet_path = stem.parent / f"{stem.name}.parquet"
+        self.npy_path = stem.parent / f"{stem.name}.npy"
+        self.schema = _schema(self.columns, metadata)
+        self._pq = pq.ParquetWriter(self.parquet_path, self.schema)
+        self._npy = np.lib.format.open_memmap(self.npy_path, mode="w+", dtype=_npy_dtype(self.columns),
+                                              shape=(num_rows,))
+        self.rows = 0
+
+    def write(self, df: pd.DataFrame) -> None:
+        import pyarrow as pa
+
+        df = df[[c.name for c in self.columns]]
+        self._pq.write_table(pa.Table.from_pandas(df, schema=self.schema, preserve_index=False))
+        n = len(df)
+        for c in self.columns:
+            self._npy[c.name][self.rows: self.rows + n] = df[c.name].to_numpy()
+        self.rows += n
+
+    def close(self) -> None:
+        self._pq.close()
+        self._npy.flush()
+        del self._npy
+
+
+def read_parts(folder: Path):
+    """Part files of one modality folder, in shard order, with their row counts."""
+    import pyarrow.parquet as pq
+
+    parts = sorted(folder.glob(f"*{PART_SUFFIX}"), key=lambda p: _shard_index(p.name))
+    return [(p, pq.ParquetFile(p).metadata.num_rows) for p in parts]
+
+
+def _shard_index(name: str) -> int:
+    m = re.search(r"_shard(\d+)", name)
+    return int(m.group(1)) if m else -1
+
+
+def part_name(epoch: Epoch, modality: str, shard_index: int) -> str:
+    return f"{epoch.session_name}_{modality}_shard{shard_index:04d}"
+
+
+# ── Plot helpers (x axis: sort time, seconds) ────────────────────────────────
+def _format_seconds_axis(ax, label="Sort time (s)"):
+    from matplotlib.ticker import FuncFormatter
+
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.set_xlabel(label)
+
+
+def _shade(ax, intervals, color, alpha=0.5, label=None):
+    for i, (a, b) in enumerate(intervals):
+        ax.axvspan(a, b, facecolor=color, edgecolor=color, alpha=alpha, lw=0.8, zorder=0,
+                   label=label if i == 0 else None)
+
+
+class Envelope:
+    """Per-pixel min and max of a time series: every sample drawn, at any length."""
+
+    def __init__(self, t0: float, t1: float, num_pixels: int, channels):
+        self.t0, self.span = t0, max(t1 - t0, 1e-9)
+        self.n = num_pixels
+        self.lo = {c: np.full(num_pixels, np.inf) for c in channels}
+        self.hi = {c: np.full(num_pixels, -np.inf) for c in channels}
+
+    def add(self, t: np.ndarray, values: dict) -> None:
+        if not len(t):
+            return
+        px = np.clip(((t - self.t0) / self.span * self.n).astype(np.int64), 0, self.n - 1)
+        order = np.argsort(px, kind="stable")
+        px = px[order]
+        starts = np.flatnonzero(np.r_[True, px[1:] != px[:-1]])
+        idx = px[starts]
+        for c, v in values.items():
+            v = np.asarray(v, dtype="float64")[order]
+            self.lo[c][idx] = np.minimum(self.lo[c][idx], np.minimum.reduceat(v, starts))
+            self.hi[c][idx] = np.maximum(self.hi[c][idx], np.maximum.reduceat(v, starts))
+
+    def x(self) -> np.ndarray:
+        return self.t0 + (np.arange(self.n) + 0.5) / self.n * self.span
+
+    def band(self, c):
+        lo, hi = self.lo[c].copy(), self.hi[c].copy()
+        empty = ~np.isfinite(lo)
+        lo[empty] = np.nan
+        hi[empty] = np.nan
+        return lo, hi
+
+
+def _sample_gaps(t: np.ndarray, gap_s: float, prev_t: float | None):
+    """[(start, end)] where consecutive samples are more than gap_s apart."""
+    if not len(t):
+        return [], prev_t
+    tt = np.r_[prev_t, t] if prev_t is not None else t
+    d = np.diff(tt)
+    hit = np.flatnonzero(d > gap_s)
+    return [(float(tt[i]), float(tt[i + 1])) for i in hit], float(t[-1])
+
+
+def _edge_gaps(first_t: float | None, last_t: float | None, duration_s: float, gap_s: float):
+    """No-sample spans between the epoch's ends and the first / last sample (sort time)."""
+    if first_t is None:
+        return [(0.0, duration_s)]
+    edges = []
+    if first_t > gap_s:
+        edges.append((0.0, first_t))
+    if duration_s - last_t > gap_s:
+        edges.append((last_t, duration_s))
+    return edges
+
+
+def _invalid_sort_time(epoch: Epoch):
+    return [(a - epoch.clock_start_s, b - epoch.clock_start_s) for a, b in epoch.invalid_intervals_s]
+
+
+# ── Modalities ───────────────────────────────────────────────────────────────
+class Modality:
+    """One behavior stream. Subclasses define the columns and the two steps."""
+
+    name = ""
+    columns: tuple = ()
+
+    @property
+    def all_columns(self):
+        return TIME_COLUMNS + tuple(self.columns)
+
+    def compute_shard(self, job: dict, epoch: Epoch, out_dir: Path) -> Path | None:
+        raise NotImplementedError
+
+    def collect(self, folder: Path, epoch: Epoch, params: dict, out_dir: Path) -> dict:
+        return collect_generic(self.name, folder, epoch, out_dir, params)
+
+    def finish_rows(self, df: pd.DataFrame, epoch: Epoch) -> pd.DataFrame:
+        """Crop to the epoch, sort, and add the common time columns."""
+        df = df[(df["harp_time_s"] >= epoch.clock_start_s) & (df["harp_time_s"] < epoch.clock_end_s)]
+        df = df.sort_values("harp_time_s", kind="stable").reset_index(drop=True)
+        df["sort_time_s"] = epoch.sort_time(df["harp_time_s"])
+        df["in_ephys"] = epoch.in_ephys(df["harp_time_s"])
+        return df
+
+
+class Acceleration(Modality):
+    """Head-mounted BNO055 acceleration, every sample (about 100 Hz), unbinned."""
+
+    name = "acceleration"
+    subdir = "behavior/OnixBNO055Data"
+    columns = (
+        Column("acceleration_x_m_s2", "float32", "Acceleration X", "m/s^2", "BNO055 X axis"),
+        Column("acceleration_y_m_s2", "float32", "Acceleration Y", "m/s^2", "BNO055 Y axis"),
+        Column("acceleration_z_m_s2", "float32", "Acceleration Z", "m/s^2", "BNO055 Z axis"),
+        Column("acceleration_magnitude_m_s2", "float32", "Acceleration magnitude", "m/s^2",
+               "sqrt(x^2 + y^2 + z^2)"),
+    )
+
+    def compute_shard(self, job, epoch, out_dir):
+        from pirouette_data.ingestion import get_s3_client
+        from pirouette_data.kinematics import list_bno_chunks, read_bno_acceleration
+
+        params = job["modalities"].get(self.name, {})
+        root = epoch.session_s3_path
+        client = get_s3_client() if root.startswith("s3://") else None
+        sources = [s for s, _ in list_bno_chunks(f"{root}/{self.subdir}", s3_client=client)]
+        mine = files_in_window(sources, (job["files_from_harp_s"], job["files_to_harp_s"]))
+        log.info(f"\tacceleration: {len(mine)} BNO file(s)")
+        if not mine:
+            return None
+        with ThreadPoolExecutor(max_workers=int(params.get("workers", 8))) as pool:
+            parts = list(pool.map(lambda s: read_bno_acceleration(s, s3_client=client), mine))
+        acc = pd.concat(parts, ignore_index=True)
+        x, y, z = (acc[c].to_numpy("float64") for c in ("x", "y", "z"))
+        df = pd.DataFrame({
+            "harp_time_s": acc["seconds"].to_numpy("float64"),
+            "acceleration_x_m_s2": x.astype("float32"),
+            "acceleration_y_m_s2": y.astype("float32"),
+            "acceleration_z_m_s2": z.astype("float32"),
+            "acceleration_magnitude_m_s2": np.sqrt(x * x + y * y + z * z).astype("float32"),
+        })
+        df = self.finish_rows(df, epoch)
+        if df.empty:
+            return None
+        path = out_dir / f"{part_name(epoch, self.name, job['shard_index'])}{PART_SUFFIX}"
+        return write_part(df, path, self.all_columns, epoch, self.name, {"files": [str(s) for s in mine]})
+
+    def collect(self, folder, epoch, params, out_dir):
+        return collect_generic(
+            self.name, folder, epoch, out_dir, params,
+            channels=[c.name for c in self.columns[::-1]],  # magnitude on top
+            title="BNO055 acceleration (every sample)",
+            day_night_strip=True,
+        )
+
+
+class Luminance(Modality):
+    """Normalized luminance of a behavior camera (external lighting) and the
+    adaptive light-state model fitted to it."""
+
+    name = "luminance"
+    part_columns = (
+        Column("luminance_raw", "float64", "Raw luminance", "",
+               "Mean pixel value / 255 of the sampled frame"),
+        Column("video_file", "str", "Video file", "", "Video chunk the frame is from"),
+        Column("video_frame", "int64", "Video frame", "", "Frame index in the video chunk"),
+    )
+    final_columns = part_columns + (
+        Column("luminance_2f", "float64", "Two-sample luminance", "",
+               "Average of each sample and the one before it (raw units)"),
+        Column("luminance_norm", "float64", "Normalized luminance", "",
+               "luminance_2f scaled over the epoch (see pirouette:info scaling), 0-1"),
+        Column("light_state", "float64", "Light state", "",
+               "Adaptive light-cycle model: 0 = off, 1 = on, in between during a ramp"),
+        Column("light_on", "int8", "Light on", "", "1 where light_state >= 0.5, else 0"),
+    )
+
+    @property
+    def columns(self):
+        return self.part_columns
+
+    def compute_shard(self, job, epoch, out_dir):
+        from pirouette_data import ingestion, luminance
+
+        p = {"camera": "TopCamera", "sample_hz": 0.25, "mode": "keyframe", "anonymous_s3": True,
+             **job["modalities"].get(self.name, {})}
+        video_uri = f"{epoch.session_s3_path}/behavior-videos"
+        s3 = luminance.make_s3_client(p["anonymous_s3"], max_connections=8)
+        keys = ingestion.list_camera_csv_keys(video_uri, p["camera"], s3_client=s3)
+        mine = files_in_window(keys, (job["files_from_harp_s"], job["files_to_harp_s"]))
+        log.info(f"\tluminance: {len(mine)} {p['camera']} chunk(s)")
+        if not mine:
+            return None
+        tables = [
+            table for _, table, _ in luminance.process_chunks(
+                video_uri, p["camera"], mine, sample_hz=p["sample_hz"], mode=p["mode"],
+                anonymous=p["anonymous_s3"], n_workers=p.get("workers"),
+                max_decodes=p.get("max_decodes"), io_threads=int(p.get("io_threads", 8)),
+            )
+        ]
+        raw = pd.concat(tables, ignore_index=True).drop_duplicates(["source_file", "frame"])
+        df = pd.DataFrame({
+            "harp_time_s": raw["harp_time"].to_numpy("float64"),
+            "luminance_raw": raw["luminance"].to_numpy("float64"),
+            "video_file": raw["source_file"].astype(str).to_numpy(),
+            "video_frame": raw["frame"].to_numpy("int64"),
+        })
+        df = self.finish_rows(df, epoch)
+        if df.empty:
+            return None
+        path = out_dir / f"{part_name(epoch, self.name, job['shard_index'])}{PART_SUFFIX}"
+        info = {"camera": p["camera"], "sample_hz": p["sample_hz"], "mode": p["mode"]}
+        return write_part(df, path, self.all_columns, epoch, self.name, info)
+
+    def collect(self, folder, epoch, params, out_dir):
+        from pirouette_data import ingestion, luminance
+
+        p = {"scaling": luminance.DEFAULT_SCALING, "low_percentile": luminance.DEFAULT_LOW_PERCENTILE,
+             "high_percentile": luminance.DEFAULT_HIGH_PERCENTILE, "light_cycle": True, **params}
+        parts = read_parts(folder)
+        df = pd.concat([pd.read_parquet(path) for path, _ in parts], ignore_index=True)
+        df = (df.drop_duplicates(["video_file", "video_frame"])
+                .sort_values("harp_time_s", kind="stable").reset_index(drop=True))
+        df["luminance_2f"], df["luminance_norm"] = luminance.normalized_luminance(
+            df["luminance_raw"].to_numpy(), p["low_percentile"], p["high_percentile"], p["scaling"])
+        df["light_state"], df["light_on"] = np.nan, np.int8(0)
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = out_dir / f"{epoch.session_name}_{self.name}"
+        notes, fit = [], None
+        if p["light_cycle"]:
+            fit = self._fit_light_cycle(df, stem, notes)
+        meta = table_metadata(self.all_final_columns, epoch, self.name,
+                              {"scaling": p["scaling"], "light_cycle": fit is not None, "notes": notes,
+                               "num_parts": len(parts)})
+        writer = TableWriter(stem, self.all_final_columns, len(df), meta)
+        writer.write(df)
+        writer.close()
+        self._plot(df, epoch, stem.parent / f"{stem.name}.png", fit is not None)
+        return {"rows": len(df), "parquet": writer.parquet_path.name, "npy": writer.npy_path.name,
+                "plot": f"{stem.name}.png", "light_cycle": fit is not None, "notes": notes}
+
+    @property
+    def all_final_columns(self):
+        return TIME_COLUMNS + self.final_columns
+
+    def _fit_light_cycle(self, df, stem, notes):
+        from pirouette_data import ingestion
+        from pirouette_data import light_cycle_adaptive as lca
+        from pirouette_data.light_cycle import save_light_cycle
+
+        times = pd.DatetimeIndex(ingestion.harp_to_datetime(df["harp_time_s"]))
+        y = df["luminance_norm"].to_numpy("float64")
+        ok = np.isfinite(y)
+        try:
+            ad = lca.fit_adaptive_ramps(times[ok], y[ok])
+            if not ad.events["fitted"].any():
+                raise ValueError("no lights-on or lights-off ramp has enough data")
+        except Exception as exc:  # too little data, e.g. a short test epoch
+            notes.append(f"light-cycle fit failed: {exc}")
+            log.warning(f"\tluminance: light-cycle fit failed ({exc}); light_state left NaN")
+            return None
+        # fit_adaptive_ramps keeps rows in time order (the table already is)
+        state = ad.table["light_state"].to_numpy()
+        df.loc[ok, "light_state"] = state
+        df.loc[ok, "light_on"] = (state >= 0.5).astype(np.int8)
+        extras = {
+            "ramps_on": lambda p: lca.plot_ramps(ad, "on", p),
+            "ramps_off": lambda p: lca.plot_ramps(ad, "off", p),
+            "ramp_summary": lambda p: lca.plot_ramp_summary(ad, p),
+        }
+        for suffix, make in extras.items():
+            try:
+                make(stem.parent / f"{stem.name}_{suffix}.png")
+            except Exception as exc:  # e.g. no ramp of one kind fitted
+                notes.append(f"{suffix} plot skipped: {exc}")
+        ad.events.to_csv(stem.parent / f"{stem.name}_ramp_events.csv", index=False)
+        save_light_cycle(ad.base, stem.parent / f"{stem.name}_light_cycle.json")
+        log.info("\t" + lca.describe(ad).replace("\n", "\n\t"))
+        return ad
+
+    def _plot(self, df, epoch, path, has_state):
+        import matplotlib.pyplot as plt
+
+        t = df["sort_time_s"].to_numpy()
+        gap_s = 10 * float(np.median(np.diff(t))) if len(t) > 1 else np.inf
+        gaps, _ = _sample_gaps(t, gap_s, None)
+        brk = np.searchsorted(t, [b for _, b in gaps])
+        gaps += _edge_gaps(float(t[0]), float(t[-1]), epoch.duration_s, gap_s)
+
+        def line(v):
+            return np.insert(t.astype(float), brk, np.nan), np.insert(np.asarray(v, float), brk, np.nan)
+
+        rows = 2 if has_state else 1
+        fig, axes = plt.subplots(rows, 1, figsize=(14, 3.6 * rows), sharex=True, squeeze=False)
+        axes = axes[:, 0]
+        panels = [("luminance_norm", "Normalized luminance")]
+        if has_state:
+            panels.append(("light_state", "Light state (1 = on, 0 = off)"))
+        for ax, (col, ylabel) in zip(axes, panels):
+            _shade(ax, gaps, "salmon", label="No luminance samples")
+            _shade(ax, _invalid_sort_time(epoch), "0.75", alpha=0.6, label="Ephys gap / filler")
+            ax.plot(*line(df[col]), color="black", lw=0.5)
+            ax.set_ylabel(ylabel)
+            ax.set_ylim(-0.05, 1.05)
+            ax.spines[["top", "right"]].set_visible(False)
+        axes[0].set_title(f"{epoch.session_name}: luminance" + (" and light state" if has_state else ""))
+        if gaps or epoch.invalid_intervals_s:
+            axes[0].legend(loc="upper right", frameon=False, fontsize=8)
+        axes[-1].set_xlim(0, epoch.duration_s)
+        _format_seconds_axis(axes[-1])
+        fig.tight_layout()
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+
+
+MODALITIES: dict[str, Modality] = {m.name: m for m in (Acceleration(), Luminance())}
+
+
+# ── Generic concatenation (also used by acceleration) ───────────────────────
+def collect_generic(name, folder: Path, epoch: Epoch, out_dir: Path, params: dict,
+                    channels=None, title=None, day_night_strip=False,
+                    num_pixels: int = 4000) -> dict:
+    """Concatenate a modality's parts (in shard order) into the final parquet,
+    npy and plot, streaming: memory holds one part at a time.
+
+    The plot draws every sample: per pixel column, the band from the minimum to
+    the maximum of the samples in it. Columns plotted: *channels*, else every
+    numeric column after the time columns.
+    """
+    import pyarrow.parquet as pq
+
+    parts = read_parts(folder)
+    if not parts:
+        return {"rows": 0, "notes": ["no parts"]}
+    schema = pq.read_schema(parts[0][0])
+    meta = {k.decode(): json.loads(v) for k, v in (schema.metadata or {}).items() if k.startswith(b"pirouette:")}
+    colmeta = meta.get("pirouette:columns", {})
+    columns = [Column(n, colmeta.get(n, {}).get("dtype") or _arrow_dtype(schema.field(n).type),
+                      colmeta.get(n, {}).get("label", n), colmeta.get(n, {}).get("unit", ""),
+                      colmeta.get(n, {}).get("description", "")) for n in schema.names]
+    if channels is None:
+        skip = {c.name for c in TIME_COLUMNS}
+        channels = [c.name for c in columns if c.name not in skip and c.dtype not in ("str", "bool")]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = out_dir / f"{epoch.session_name}_{name}"
+    total = sum(n for _, n in parts)
+    writer = TableWriter(stem, columns, total,
+                         {**meta, "pirouette:epoch": epoch.to_dict(),
+                          "pirouette:info": {**meta.get("pirouette:info", {}), "num_parts": len(parts)}})
+    env = Envelope(0.0, epoch.duration_s, num_pixels, channels)
+    gaps, prev_t, last, first_t = [], None, -np.inf, None
+    gap_s = float(params.get("gap_s", 1.0))
+    for path, _ in parts:
+        df = pd.read_parquet(path)
+        if len(df) and df["harp_time_s"].iloc[0] < last:
+            df = df.sort_values("harp_time_s", kind="stable")
+            log.warning(f"\t{name}: {path.name} overlaps the previous part in time")
+        writer.write(df)
+        t = df["sort_time_s"].to_numpy()
+        if first_t is None and len(t):
+            first_t = float(t[0])
+        env.add(t, {c: df[c].to_numpy() for c in channels})
+        new_gaps, prev_t = _sample_gaps(t, gap_s, prev_t)
+        gaps += new_gaps
+        last = df["harp_time_s"].iloc[-1] if len(df) else last
+    writer.close()
+    gaps += _edge_gaps(first_t, prev_t, epoch.duration_s, gap_s)
+    _plot_envelope(env, channels, {c.name: c for c in columns}, gaps, epoch,
+                   stem.parent / f"{stem.name}.png", title or f"{epoch.session_name}: {name}",
+                   day_night_strip)
+    return {"rows": writer.rows, "parquet": writer.parquet_path.name, "npy": writer.npy_path.name,
+            "plot": f"{stem.name}.png", "gaps": len(gaps),
+            "gap_total_s": float(sum(b - a for a, b in gaps))}
+
+
+def _arrow_dtype(t) -> str:
+    s = str(t)
+    return {"double": "float64", "float": "float32", "bool": "bool", "int64": "int64", "int8": "int8",
+            "string": "str", "large_string": "str"}.get(s, "float64")
+
+
+def _plot_envelope(env: Envelope, channels, colinfo, gaps, epoch: Epoch, path: Path, title: str,
+                   day_night_strip: bool):
+    import matplotlib.pyplot as plt
+
+    n = len(channels) + (1 if day_night_strip else 0)
+    ratios = ([0.2] if day_night_strip else []) + [1] * len(channels)
+    fig, axes = plt.subplots(n, 1, sharex=True, figsize=(16, 2.0 + 1.8 * len(channels)),
+                             gridspec_kw={"height_ratios": ratios}, constrained_layout=True)
+    axes = np.atleast_1d(axes)
+    if day_night_strip:
+        _day_night_strip(axes[0], epoch)
+        axes[0].set_title(title)
+        panels = axes[1:]
+    else:
+        panels = axes
+        panels[0].set_title(title)
+    x = env.x()
+    for ax, c in zip(panels, channels):
+        _shade(ax, gaps, "salmon", label="No samples")
+        _shade(ax, _invalid_sort_time(epoch), "0.75", alpha=0.6, label="Ephys gap / filler")
+        lo, hi = env.band(c)
+        ax.fill_between(x, lo, hi, color="black", lw=0, step="mid")
+        info = colinfo.get(c)
+        label = info.label if info else c
+        unit = f"\n({info.unit})" if info and info.unit else ""
+        ax.set_ylabel(f"{label}{unit}")
+        ax.spines[["top", "right"]].set_visible(False)
+    if gaps or epoch.invalid_intervals_s:
+        panels[0].legend(loc="upper right", frameon=False, fontsize=8)
+    panels[-1].set_xlim(0, epoch.duration_s)
+    _format_seconds_axis(panels[-1])
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+def _day_night_strip(ax, epoch: Epoch, dawn_h=6.0, dusk_h=20.0, ramp_h=0.5):
+    """Nominal lights on/off (Pacific time of day) above the panels."""
+    from pirouette_data.ingestion import harp_to_datetime
+
+    t = np.linspace(0, epoch.duration_s, 2000)
+    when = pd.DatetimeIndex(harp_to_datetime(pd.Series(epoch.clock_start_s + t)))
+    tod = np.asarray(when.hour + when.minute / 60 + when.second / 3600, dtype="float64")
+    day = np.clip((tod - dawn_h) / ramp_h, 0, 1) * np.clip(1 - (tod - dusk_h) / ramp_h, 0, 1)
+    rgb = day[:, None] * np.array([1.0, 0.88, 0.25]) + (1 - day[:, None]) * np.array([0.25, 0.25, 0.25])
+    ax.imshow(rgb[np.newaxis], aspect="auto", extent=[0, epoch.duration_s, 0, 1], origin="lower")
+    ax.set_yticks([])
+    ax.tick_params(bottom=False, labelbottom=False)
+    for s in ax.spines.values():
+        s.set_visible(False)
+
+
+# ── Capsule entry points ─────────────────────────────────────────────────────
+def find_files(root: Path, pattern: str) -> list[Path]:
+    """Files matching *pattern* in root and one folder down."""
+    found = {}
+    for base in [root] + sorted(p for p in root.iterdir() if p.is_dir()):
+        for p in sorted(base.glob(pattern)):
+            if p.is_file():
+                found.setdefault(p.name, p)
+    return list(found.values())
+
+
+def dispatch(data_dir: Path, results_dir: Path, shard_hours: int, modalities: dict) -> list[Path]:
+    """Behavior job json per shard, from the chronic dispatch's ``job_*.json`` and
+    the timestamp alignment's ``timestamps_<recording>.json``.
+
+    All shanks of a session share one epoch (the alignment computes the same
+    mapping for them); a session whose shanks disagree raises.
+    """
+    unknown = sorted(set(modalities) - set(MODALITIES))
+    if unknown:
+        raise ValueError(f"Unknown modalities {unknown}; known: {sorted(MODALITIES)}")
+    jobs = {}
+    for p in find_files(data_dir, "job*.json"):
+        try:
+            job = json.loads(p.read_text())
+        except Exception:
+            continue
+        if isinstance(job, dict) and "recording_dict" in job and "session_s3_path" in job:
+            jobs[job["recording_name"]] = job
+    epochs: dict[str, Epoch] = {}
+    for p in find_files(data_dir, "timestamps_*.json"):
+        ts = json.loads(p.read_text())
+        job = jobs.get(ts.get("recording_name"))
+        if job is None:
+            log.warning(f"{p.name}: no job json for {ts.get('recording_name')}; skipped")
+            continue
+        epoch = epoch_from_alignment(ts, job["session_name"], job["session_s3_path"], p.name)
+        known = epochs.get(epoch.session_name)
+        if known is None:
+            epochs[epoch.session_name] = epoch
+        elif (abs(known.clock_start_s - epoch.clock_start_s) > 1e-6
+              or abs(known.clock_end_s - epoch.clock_end_s) > 1e-6):
+            raise RuntimeError(f"{p.name}: its epoch differs from {known.source} in the same session")
+        else:
+            known.recording_names += epoch.recording_names
+    results_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for epoch in epochs.values():
+        windows = shard_windows(epoch, shard_hours)
+        log.info(f"{epoch.session_name}: {harp_iso(epoch.clock_start_s)} to {harp_iso(epoch.clock_end_s)} "
+                 f"({epoch.duration_s / 3600:.2f} h clock, {len(epoch.invalid_intervals_s)} ephys gap/filler "
+                 f"interval(s)) -> {len(windows)} shard(s) of {shard_hours} h")
+        for i, (a, b) in enumerate(windows):
+            job = {"format_version": FORMAT_VERSION, "session_name": epoch.session_name,
+                   "shard_index": i, "num_shards": len(windows),
+                   "files_from_harp_s": a, "files_to_harp_s": b,
+                   "files_from_iso": harp_iso(a), "files_to_iso": harp_iso(b),
+                   "modalities": modalities, "epoch": epoch.to_dict()}
+            path = results_dir / f"{JOB_PREFIX}{epoch.session_name}_shard{i:04d}.json"
+            path.write_text(json.dumps(job, indent=2))
+            written.append(path)
+    return written
+
+
+def run_shard(data_dir: Path, results_dir: Path) -> dict:
+    """Compute every modality of the behavior job(s) found in data_dir."""
+    summary = {}
+    for job_path in find_files(data_dir, f"{JOB_PREFIX}*.json"):
+        job = json.loads(job_path.read_text())
+        epoch = Epoch.from_dict(job["epoch"])
+        tag = part_name(epoch, "{}", job["shard_index"])
+        log.info(f"{job_path.name}: files from {job['files_from_iso']} to {job['files_to_iso']}")
+        # The collector reads every shard's job (parameters, epoch) from here
+        (results_dir / job_path.name).write_text(job_path.read_text())
+        for name in job["modalities"]:
+            out_dir = results_dir / name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = MODALITIES[name].compute_shard(job, epoch, out_dir)
+            if path is None:
+                marker = out_dir / f"{tag.format(name)}{EMPTY_SUFFIX}"
+                marker.write_text(f"No {name} samples in shard {job['shard_index']}\n")
+                summary[(job_path.name, name)] = 0
+            else:
+                import pyarrow.parquet as pq
+
+                summary[(job_path.name, name)] = pq.ParquetFile(path).metadata.num_rows
+                log.info(f"\t{name}: {summary[(job_path.name, name)]:,} rows -> {path.name}")
+    return summary
+
+
+def collect(data_dir: Path, results_dir: Path, params: dict | None = None) -> dict:
+    """Concatenate every modality folder found in data_dir (and one level down).
+
+    Registered modalities use their own collect; other folders holding parts
+    are concatenated generically. Parameters per modality come from the shard
+    jobs, overridden by *params* (``{modality: {...}}``).
+    """
+    params = params or {}
+    jobs = [json.loads(p.read_text()) for p in find_files(data_dir, f"{JOB_PREFIX}*.json")]
+    if not jobs:
+        return {}
+    sessions = {j["session_name"]: j for j in jobs}
+    folders = {}
+    for base in [data_dir] + sorted(p for p in data_dir.iterdir() if p.is_dir()):
+        for d in sorted(p for p in base.iterdir() if p.is_dir()):
+            if any(d.glob(f"*{PART_SUFFIX}")) or any(d.glob(f"*{EMPTY_SUFFIX}")):
+                folders.setdefault(d.name, []).append(d)
+    summary = {}
+    for session, job in sessions.items():
+        epoch = Epoch.from_dict(job["epoch"])
+        expected = job["num_shards"]
+        for name, dirs in folders.items():
+            folder = dirs[0]
+            parts = [p for p in folder.glob(f"{epoch.session_name}_{name}_shard*{PART_SUFFIX}")]
+            empty = [p for p in folder.glob(f"{epoch.session_name}_{name}_shard*{EMPTY_SUFFIX}")]
+            if len(parts) + len(empty) != expected:
+                log.warning(f"{session} {name}: {len(parts)} part(s) + {len(empty)} empty of "
+                            f"{expected} shard(s)")
+            mparams = {**job["modalities"].get(name, {}), **params.get(name, {})}
+            modality = MODALITIES.get(name)
+            log.info(f"{session}: collecting {name} ({len(parts)} part(s))"
+                     + ("" if modality else " (generic)"))
+            out_dir = results_dir / session / name
+            if not parts:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"NO_{name.upper()}_SAMPLES.txt").write_text(
+                    f"No {name} samples in any of the {expected} shard(s)\n")
+                summary[(session, name)] = {"rows": 0}
+                continue
+            if modality is not None:
+                summary[(session, name)] = modality.collect(folder, epoch, mparams, out_dir)
+            else:
+                summary[(session, name)] = collect_generic(name, folder, epoch, out_dir, mparams)
+        (results_dir / session).mkdir(parents=True, exist_ok=True)
+        (results_dir / session / "epoch.json").write_text(json.dumps(epoch.to_dict(), indent=2))
+    return summary
