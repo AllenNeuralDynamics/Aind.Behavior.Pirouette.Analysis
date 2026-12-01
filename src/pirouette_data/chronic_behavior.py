@@ -636,8 +636,54 @@ class Modality:
         return df
 
 
+#: Nominal BNO055 rate (Hz); the measured median interval is 9.984 ms, with jitter
+BNO_NATIVE_HZ = 100.0
+
+
+def acceleration_downsample_hz(params: dict) -> float | None:
+    """The ``downsample_hz`` parameter, checked; ``None`` keeps every sample.
+
+    The bins must tile every Harp hour (3600 * hz a whole number, e.g. 50, 25,
+    10, 1, 0.5 Hz): hourly files lie within their hour and segments are whole
+    hours, so no bin is split between two segments.
+    """
+    hz = params.get("downsample_hz")
+    if hz is None or (isinstance(hz, str) and hz.strip().lower() in ("", "none", "null")):
+        return None
+    hz = float(hz)
+    if not 0 < hz <= BNO_NATIVE_HZ:
+        raise ValueError(f"acceleration downsample_hz must be in (0, {BNO_NATIVE_HZ:g}] or None, got {hz:g}")
+    bins_per_hour = SECONDS_PER_HOUR * hz
+    if abs(bins_per_hour - round(bins_per_hour)) > 1e-9:
+        raise ValueError(f"acceleration downsample_hz {hz:g}: 3600 * hz must be a whole number "
+                         "so the bins tile every Harp hour")
+    return hz
+
+
+def bin_mean(df: pd.DataFrame, hz: float, value_columns) -> pd.DataFrame:
+    """Mean of each column in bins of 1/hz s on the absolute Harp grid.
+
+    Bin k covers [k / hz, (k + 1) / hz); its row is stamped at the bin center.
+    Bins with no samples get no row, so gaps stay gaps.
+    """
+    t = df["harp_time_s"].to_numpy("float64")
+    k = np.floor(t * hz).astype(np.int64)
+    keys, inverse = np.unique(k, return_inverse=True)
+    counts = np.bincount(inverse, minlength=len(keys))
+    out = {"harp_time_s": (keys + 0.5) / hz}
+    for c in value_columns:
+        sums = np.bincount(inverse, weights=df[c].to_numpy("float64"), minlength=len(keys))
+        out[c] = (sums / counts).astype(df[c].dtype)
+    return pd.DataFrame(out)
+
+
 class Acceleration(Modality):
-    """Head-mounted BNO055 acceleration, every sample (about 100 Hz), unbinned."""
+    """Head-mounted BNO055 acceleration, about 100 Hz.
+
+    Every sample by default. With ``downsample_hz`` (e.g. 10), the mean of each
+    1/hz s bin on the Harp clock (a boxcar, which also low-passes). The magnitude
+    is the mean of the per-sample magnitudes, so movement does not cancel out.
+    """
 
     name = "acceleration"
     subdir = "behavior/OnixBNO055Data"
@@ -675,16 +721,29 @@ class Acceleration(Modality):
             "acceleration_z_m_s2": z.astype("float32"),
             "acceleration_magnitude_m_s2": np.sqrt(x * x + y * y + z * z).astype("float32"),
         })
+        hz = acceleration_downsample_hz(params)
+        if hz is not None:
+            # Crop the samples to the epoch first, so edge bins hold only epoch samples
+            df = df[(df["harp_time_s"] >= epoch.clock_start_s) & (df["harp_time_s"] < epoch.clock_end_s)]
+            df = bin_mean(df, hz, [c.name for c in self.columns])
         df = self.finish_rows(df, epoch)
         if df.empty:
             return None
         path = out_dir / f"{part_name(epoch.session_name, self.name, job['segment_index'])}{PART_SUFFIX}"
-        return write_part(df, path, self.all_columns, epoch, self.name, {"files": [str(s) for s in mine]})
+        return write_part(df, path, self.all_columns, epoch, self.name,
+                          {"files": [str(s) for s in mine], "downsample_hz": hz,
+                           "sampling": "every sample" if hz is None else f"mean of 1/{hz:g} s bins, "
+                                       "stamped at the bin center"})
 
     def plot(self, table, epoch, path, params):
+        hz = acceleration_downsample_hz(params)
+        gap_s = float(params.get("gap_s", 1.0))
+        if hz is not None:
+            gap_s = max(gap_s, 1.5 / hz)  # consecutive bins are 1/hz apart
+        what = "every sample" if hz is None else f"downsampled to {hz:g} Hz"
         return plot_envelope(table, epoch, path, channels=list(self.plot_channels),
-                             title=f"{epoch.session_name}: BNO055 acceleration (every sample)",
-                             day_night_strip=True, gap_s=float(params.get("gap_s", 1.0)))
+                             title=f"{epoch.session_name}: BNO055 acceleration ({what})",
+                             day_night_strip=True, gap_s=gap_s)
 
 
 class Luminance(Modality):
@@ -859,6 +918,8 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
     unknown = sorted(set(modalities) - set(MODALITIES))
     if unknown:
         raise ValueError(f"Unknown modalities {unknown}; known: {sorted(MODALITIES)}")
+    if "acceleration" in modalities:
+        acceleration_downsample_hz(modalities["acceleration"])  # fail here, not in every instance
     jobs = {}
     for p in find_files(data_dir, "job*.json"):
         try:
