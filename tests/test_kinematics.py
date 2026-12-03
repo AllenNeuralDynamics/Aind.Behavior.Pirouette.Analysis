@@ -342,3 +342,116 @@ def test_velocity_bad_method_raises():
     df = _moving_ears_df(n=5)
     with pytest.raises(ValueError):
         kinematics.ear_velocity_estimate(df, method="nope")
+
+
+# ---------------------------------------------------------------------------
+# BNO055: parsing and timing by the ONIX clock
+# ---------------------------------------------------------------------------
+_BNO_HEADER = (
+    "Seconds,Value.EulerAngle.Yaw,Value.EulerAngle.Pitch,Value.EulerAngle.Roll,"
+    "Value.Quaternion.X,Value.Quaternion.Y,Value.Quaternion.Z,Value.Quaternion.W,"
+    "Value.Quaternion.IsIdentity,Value.Acceleration.X,Value.Acceleration.Y,"
+    "Value.Acceleration.Z,Value.Gravity.X,Value.Gravity.Y,Value.Gravity.Z,"
+    "Value.Temperature,Value.Calibration,Value.Clock,Value.HubClock"
+)
+
+
+def _bno_row(seconds, x, clock, calibration="MagnetometerFull, AccelerometerLow, GyroscopeFull"):
+    # Value.Calibration is unquoted and holds a variable number of commas
+    return f"{seconds},1,2,3,0,0,0,1,False,{x},{x + 1},{x + 2},0,0,9.8,40,{calibration},{clock},0"
+
+
+def test_parse_bno_ragged_rows_and_clock():
+    rows = [
+        _bno_row(100.0, 0.5, 1000),
+        _bno_row(100.01, 1.5, 3500, calibration="None"),
+        _bno_row(100.02, 2.5, 6000, calibration="A, B, C, D"),
+    ]
+    raw = ("\n".join([_BNO_HEADER, *rows]) + "\n").encode()
+    acc = kinematics.parse_bno_acceleration(raw)
+    assert list(acc.columns) == ["seconds", "x", "y", "z", "clock"]
+    np.testing.assert_array_equal(acc["clock"], [1000, 3500, 6000])
+    np.testing.assert_allclose(acc["x"], [0.5, 1.5, 2.5])
+    np.testing.assert_allclose(acc["z"], [2.5, 3.5, 4.5])
+    np.testing.assert_allclose(acc["seconds"], [100.0, 100.01, 100.02])
+
+
+def test_parse_bno_drops_a_row_cut_off_mid_write():
+    raw = "\n".join([_BNO_HEADER, _bno_row(100.0, 0.5, 1000), _bno_row(100.01, 1.5, 3500)[:-12]]).encode()
+    acc = kinematics.parse_bno_acceleration(raw)
+    assert len(acc) == 1 and acc["clock"].iloc[0] == 1000
+
+
+def test_parse_bno_empty():
+    acc = kinematics.parse_bno_acceleration((_BNO_HEADER + "\n").encode())
+    assert acc.empty and list(acc.columns) == ["seconds", "x", "y", "z", "clock"]
+
+
+def test_harp_sync_sources():
+    s = "s3://bucket/session/behavior/OnixBNO055Data/OnixBNO055Data_2026-06-09T20-00-00.csv"
+    assert kinematics.harp_sync_sources(s) == [
+        "s3://bucket/session/behavior/OnixHarpSyncData/OnixHarpSyncData_2026-06-09T20-00-00.csv",
+        "s3://bucket/session/ecephys/OnixHarpSyncData/OnixHarpSyncData_2026-06-09T20-00-00.csv",
+    ]
+
+
+def _write_sync(path, rows):
+    lines = ["Seconds,Value.Clock,Value.HubClock,Value.HarpTime"]
+    lines += [f"{logged},{clock},{clock - 25},{harp}" for logged, clock, harp in rows]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_onix_clock_to_harp_interpolates_and_extrapolates(tmp_path):
+    # 250 ticks per Harp second; Seconds (logged) late by 20 ms and 11 s
+    _write_sync(tmp_path / "s.csv", [(10.02, 1000, 10), (11.02, 1250, 11), (23.0, 1500, 12)])
+    sync = kinematics.read_harp_sync(tmp_path / "s.csv")
+    t = kinematics.onix_clock_to_harp([1125, 1000, 750, 1750, 0], sync)
+    np.testing.assert_allclose(t[:4], [10.5, 10.0, 9.0, 13.0])
+    assert np.isnan(t[4])
+    assert np.isnan(kinematics.onix_clock_to_harp([1125], None)).all()
+
+
+def test_read_harp_sync_missing_or_short(tmp_path):
+    assert kinematics.read_harp_sync(tmp_path / "missing.csv") is None
+    _write_sync(tmp_path / "one.csv", [(10.0, 1000, 10)])
+    assert kinematics.read_harp_sync(tmp_path / "one.csv") is None
+
+
+def test_read_bno_timed_by_onix_clock(tmp_path):
+    behavior = tmp_path / "session" / "behavior"
+    (behavior / "OnixBNO055Data").mkdir(parents=True)
+    (behavior / "OnixHarpSyncData").mkdir()
+    name = "2026-06-09T20-00-00.csv"
+    rows = [_bno_row(10.502, 0.5, 1125), _bno_row(10.0 - 1.0, 1.5, 1250)]  # second: 1 s early
+    (behavior / "OnixBNO055Data" / f"OnixBNO055Data_{name}").write_text("\n".join([_BNO_HEADER, *rows]) + "\n")
+    bno = str(behavior / "OnixBNO055Data" / f"OnixBNO055Data_{name}")
+
+    # No sync file yet: Seconds kept, flagged
+    acc = kinematics.read_bno_acceleration(bno, time="onix_clock")
+    assert not acc["timed_by_clock"].any()
+    np.testing.assert_allclose(acc["seconds"], acc["logged_seconds"])
+
+    _write_sync(behavior / "OnixHarpSyncData" / f"OnixHarpSyncData_{name}", [(10.02, 1000, 10), (11.02, 1250, 11)])
+    acc = kinematics.read_bno_acceleration(bno, time="onix_clock")
+    assert acc["timed_by_clock"].all()
+    np.testing.assert_allclose(acc["seconds"], [10.5, 11.0])
+    np.testing.assert_allclose(acc["logged_seconds"], [10.502, 9.0])
+    # The default keeps the file's Seconds
+    np.testing.assert_allclose(kinematics.read_bno_acceleration(bno)["seconds"], [10.502, 9.0])
+    with pytest.raises(ValueError):
+        kinematics.read_bno_acceleration(bno, time="nope")
+
+
+def test_read_bno_falls_back_to_the_ecephys_sync_copy(tmp_path):
+    session = tmp_path / "session"
+    (session / "behavior" / "OnixBNO055Data").mkdir(parents=True)
+    (session / "ecephys" / "OnixHarpSyncData").mkdir(parents=True)
+    name = "2026-06-09T20-00-00.csv"
+    (session / "behavior" / "OnixBNO055Data" / f"OnixBNO055Data_{name}").write_text(
+        "\n".join([_BNO_HEADER, _bno_row(10.5, 0.5, 1125)]) + "\n")
+    _write_sync(session / "ecephys" / "OnixHarpSyncData" / f"OnixHarpSyncData_{name}",
+                [(10.02, 1000, 10), (11.02, 1250, 11)])
+    acc = kinematics.read_bno_acceleration(
+        str(session / "behavior" / "OnixBNO055Data" / f"OnixBNO055Data_{name}"), time="onix_clock")
+    assert acc["timed_by_clock"].all()
+    np.testing.assert_allclose(acc["seconds"], [10.5])

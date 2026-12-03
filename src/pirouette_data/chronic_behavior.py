@@ -5,11 +5,29 @@ Pipeline (Code Ocean)::
     chronic job dispatch -> timestamp alignment -> chronic behavior dispatch
         -> chronic behavior (one instance per segment, flatten) -> chronic behavior collector
 
-* **Epoch.** The sort's span on the Harp clock, from the timestamp alignment's
-  ``timestamps_<recording>.json``: from the Harp time of the sort's first ephys
+* **Epoch.** The sort's span on the spikes' clock, from the timestamp alignment's
+  ``timestamps_<recording>.json``: from the clock time of the sort's first ephys
   sample (``clock_start_s``) to just after its last (end exclusive), plus the
-  ephys gaps and filler inside it. Every behavior sample is kept or dropped by its
-  Harp time against these bounds, and timed from the same origin as the spikes.
+  ephys gaps and filler inside it.
+* **Time base.** Every stream is on the rig's one Harp clock (the White Rabbit
+  master), timed in hardware:
+
+  - ephys (the alignment's time base "harp", its default): each sample's ONIX
+    clock mapped through the Harp sync rows, ``Value.Clock`` latched at each
+    ``Value.HarpTime`` second;
+  - acceleration (BNO055, on the ONIX headstage): each sample's own
+    ``Value.Clock`` through the same sync rows (parameter ``time``, default
+    ``"onix_clock"``), so it lands exactly on the spikes' clock;
+  - luminance (camera): the Output Expander's timestamp of the frame's trigger.
+
+  The files' ``Seconds`` columns are the Harp time the PC attached when it
+  handled each row: the same clock, late by a delay that differs per stream (for
+  the ONIX sync rows typically 10-20 ms, seconds in some hours). When the spikes'
+  clock is built from them (the zarr's times_seg0, or the alignment's time base
+  "seconds"), the alignment's ``behavior_clock`` converts each behavior sample to
+  it (Harp time -> ephys frame -> the clock_s the spike times use). Either way
+  samples are kept or dropped against the epoch and timed from the same origin
+  as the spikes.
 * **Segments.** The behavior files are hourly (``<Name>_<YYYY-MM-DDTHH-MM-SS>``,
   the Harp hour in UTC); each file's samples lie within its hour. Segments are
   blocks of whole hours, so each file belongs to exactly one segment, by the hour
@@ -29,13 +47,17 @@ Table format (every modality, parquet and npy alike)
 Rows are samples in time order. The first three columns are common:
 
 ``harp_time_s`` (float64)
-    Harp time, seconds since 1904-01-01 UTC.
+    Harp time, seconds since 1904-01-01 UTC, timed in hardware (see Time base).
 ``sort_time_s`` (float64)
-    Seconds since the sort's first ephys sample: ``harp_time_s - clock_start_s``.
-    This is the time base of a Phy export in clock ticks (``time_base`` kind
-    ``elapsed_ticks`` in ``params.py``): Phy time = ``spike_times / sample_rate``.
+    Seconds since the sort's first ephys sample, on the spikes' time base:
+    ``epoch.to_clock(harp_time_s) - clock_start_s``. This is the time base of a
+    Phy export in clock ticks (``time_base`` kind ``elapsed_ticks`` in
+    ``params.py``): Phy time = ``spike_times / sample_rate``.
 ``in_ephys`` (bool)
     True where the ephys recording has samples (outside its gaps and filler).
+
+``harp_time_s`` stays Harp time whatever the spikes' clock (for wall-clock time
+and the light cycle).
 
 The modality's columns follow, named ``<quantity>_<unit>`` (``_m_s2`` = m/s^2,
 no suffix = unitless). The ``.npy`` is a structured array with the same fields
@@ -83,10 +105,14 @@ class Column:
 
 
 TIME_COLUMNS = (
-    Column("harp_time_s", "float64", "Harp time", "s", "Harp clock, seconds since 1904-01-01 UTC"),
+    Column("harp_time_s", "float64", "Harp time", "s",
+           "Harp clock, seconds since 1904-01-01 UTC, timed in hardware (acceleration: the sample's "
+           "ONIX Value.Clock through the Harp sync rows' Value.HarpTime; luminance: the Output "
+           "Expander timestamp of the frame's trigger)"),
     Column(
         "sort_time_s", "float64", "Sort time", "s",
-        "Seconds since the sort's first ephys sample (harp_time_s - epoch clock_start_s); "
+        "Seconds since the sort's first ephys sample, on the spikes' time base: harp_time_s "
+        "converted to the spikes' clock (epoch behavior_time_base), minus epoch clock_start_s; "
         "Phy time (spike_times / sample_rate) of a Phy export in clock ticks",
     ),
     Column(
@@ -104,31 +130,75 @@ def columns_metadata(columns) -> dict:
 # ── Epoch ────────────────────────────────────────────────────────────────────
 @dataclass
 class Epoch:
-    """The sort's span on the Harp clock (end exclusive) and its ephys gaps."""
+    """The sort's span on the spikes' clock (end exclusive) and its ephys gaps.
+
+    The clock is the timestamp alignment's ``clock_s``: the time base of the spike
+    times. Behavior samples are on hardware Harp time; :meth:`to_clock` converts
+    them to the spikes' clock with the alignment's ``behavior_clock`` (present
+    when the spikes' clock is built from Seconds), and is the identity otherwise
+    (time base harp: the spikes are on Harp time too).
+    ``harp_start_s`` / ``harp_end_s`` are the epoch's ends in Harp time, which
+    pick the hourly behavior files.
+    """
 
     session_name: str
     session_s3_path: str
     sampling_frequency: float
     clock_start_s: float
     clock_end_s: float  # exclusive: one sample after the sort's last
-    invalid_intervals_s: list = field(default_factory=list)  # [[start, end), ...] Harp s
+    invalid_intervals_s: list = field(default_factory=list)  # [[start, end), ...] spikes' clock s
     recording_names: list = field(default_factory=list)
     source: str = ""
+    behavior_time_base: str = "harp"  # "spikes": behavior converted with behavior_clock
+    harp_start_s: float | None = None
+    harp_end_s: float | None = None  # exclusive
+    behavior_clock: dict | None = None  # {"harp_s": [...], "clock_s": [...]}
 
     @property
     def duration_s(self) -> float:
         return self.clock_end_s - self.clock_start_s
 
+    @property
+    def harp_bounds(self) -> tuple[float, float]:
+        """The epoch's ends in Harp time (the behavior files' clock)."""
+        start = self.clock_start_s if self.harp_start_s is None else self.harp_start_s
+        end = self.clock_end_s if self.harp_end_s is None else self.harp_end_s
+        return start, end
+
+    def to_clock(self, harp_s) -> np.ndarray:
+        """Behavior Harp time to the spikes' clock (identity on the Harp time base).
+
+        Linear between the behavior_clock points; before the first and after the
+        last, offset by the first and last point (Harp and clock run at the same rate).
+        """
+        harp_s = np.asarray(harp_s, dtype="float64")
+        if self.behavior_clock is None:
+            return harp_s
+        h = np.asarray(self.behavior_clock["harp_s"], dtype="float64")
+        c = np.asarray(self.behavior_clock["clock_s"], dtype="float64")
+        out = np.interp(harp_s, h, c)
+        before, after = harp_s < h[0], harp_s > h[-1]
+        out[before] = harp_s[before] - h[0] + c[0]
+        out[after] = harp_s[after] - h[-1] + c[-1]
+        return out
+
+    def in_epoch(self, harp_s) -> np.ndarray:
+        """Behavior samples (Harp time) inside the epoch, on the spikes' clock."""
+        clock = self.to_clock(harp_s)
+        return (clock >= self.clock_start_s) & (clock < self.clock_end_s)
+
     def sort_time(self, harp_s) -> np.ndarray:
-        return np.asarray(harp_s, dtype="float64") - self.clock_start_s
+        """Sort time (s since the sort's first ephys sample) of behavior Harp times."""
+        return self.to_clock(harp_s) - self.clock_start_s
 
     def in_ephys(self, harp_s) -> np.ndarray:
-        harp_s = np.asarray(harp_s, dtype="float64")
-        inside = (harp_s >= self.clock_start_s) & (harp_s < self.clock_end_s)
+        """Behavior samples (Harp time) where the ephys recording has samples."""
+        clock = self.to_clock(harp_s)
+        inside = (clock >= self.clock_start_s) & (clock < self.clock_end_s)
         if self.invalid_intervals_s:
             bounds = np.asarray(self.invalid_intervals_s, dtype="float64")
-            i = np.searchsorted(bounds[:, 0], harp_s, side="right") - 1
-            in_gap = (i >= 0) & (harp_s < bounds[np.clip(i, 0, None), 1])
+            i = np.searchsorted(bounds[:, 0], clock, side="right") - 1
+            in_gap = (i >= 0) & (clock < bounds[np.clip(i, 0, None), 1])
             inside &= ~in_gap
         return inside
 
@@ -136,16 +206,25 @@ class Epoch:
         """The ephys gaps and filler, in sort time."""
         return [(a - self.clock_start_s, b - self.clock_start_s) for a, b in self.invalid_intervals_s]
 
-    def to_dict(self) -> dict:
+    def to_dict(self, behavior_clock: bool = True) -> dict:
+        """As a dict. ``behavior_clock=False`` leaves out the conversion points
+        (thousands; kept in the jobs and epoch.json, not in table metadata)."""
         d = asdict(self)
         d["clock_start_iso"] = harp_iso(self.clock_start_s)
         d["clock_end_iso"] = harp_iso(self.clock_end_s)
+        if not behavior_clock and d["behavior_clock"] is not None:
+            d["behavior_clock"] = {"num_points": len(self.behavior_clock["harp_s"]),
+                                   "in": "epoch.json and the behavior jobs"}
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Epoch":
         keys = cls.__dataclass_fields__
-        return cls(**{k: v for k, v in d.items() if k in keys})
+        epoch = cls(**{k: v for k, v in d.items() if k in keys})
+        if epoch.behavior_clock is not None and "harp_s" not in epoch.behavior_clock:
+            raise ValueError("this epoch has no behavior_clock points (table metadata keeps a "
+                             "summary only): read it from epoch.json or a behavior job")
+        return epoch
 
 
 def harp_iso(seconds: float) -> str:
@@ -170,6 +249,12 @@ def epoch_from_alignment(ts: dict, session_name: str, session_s3_path: str, sour
     Gaps and filler become invalid intervals the same way the Phy export makes
     them: a gap spans from one sample after its last frame to its next frame, a
     filler region from its first to one sample after its last frame.
+
+    The file's ``behavior_clock``, when it has one (time base other than harp),
+    converts behavior Harp time to the spikes' clock. Without it behavior Harp time
+    is used as is: right for the harp time base, where the spikes' clock is Harp
+    time; with ``behavior_time_base`` "harp" (no conversion could be made) or an
+    older file, it can differ from a times_seg0 clock (see :func:`dispatch`).
     """
     if not ts.get("has_timestamps"):
         raise ValueError(f"{source or 'the timestamps file'} has no timestamps (the raw zarr has none)")
@@ -186,6 +271,13 @@ def epoch_from_alignment(ts: dict, session_name: str, session_s3_path: str, sour
         invalid.append([clock_at(p - 1) + 1 / fs, clock_at(p)])
     for region in ts.get("filler_regions", []):
         invalid.append([clock_at(region["pipeline_start"]), clock_at(region["pipeline_end"] - 1) + 1 / fs])
+    base, behavior_clock, harp_start, harp_end = ts.get("behavior_time_base", "harp"), None, None, None
+    if base not in ("spikes", "harp"):
+        raise ValueError(f"{source or 'the timestamps file'}: unknown behavior_time_base {base!r}")
+    if "behavior_clock" in ts:
+        bc = ts["behavior_clock"]
+        behavior_clock = {"harp_s": list(bc["harp_s"]), "clock_s": list(bc["clock_s"])}
+        harp_start, harp_end = float(bc["harp_start_s"]), float(bc["harp_end_s"]) + 1 / fs
     return Epoch(
         session_name=session_name,
         session_s3_path=session_s3_path.rstrip("/"),
@@ -195,21 +287,36 @@ def epoch_from_alignment(ts: dict, session_name: str, session_s3_path: str, sour
         invalid_intervals_s=_merge(invalid),
         recording_names=[ts.get("recording_name", "")],
         source=source,
+        behavior_time_base=base,
+        harp_start_s=harp_start,
+        harp_end_s=harp_end,
+        behavior_clock=behavior_clock,
     )
+
+
+def spikes_on_harp_time(ts: dict) -> bool:
+    """Whether a timestamps file's clock_s is Harp time (time base harp, or an older
+    file computed from the ONIX clock through Value.HarpTime)."""
+    if "time_base" in ts:
+        return ts["time_base"] == "harp"
+    source = ts.get("timestamp_source", {})
+    return source.get("kind") == "onix_clock" and source.get("time_column", "Value.HarpTime") == "Value.HarpTime"
 
 
 # ── Segments: blocks of whole Harp hours ─────────────────────────────────────
 def segment_windows(epoch: Epoch, segment_hours: int) -> list[tuple[float, float]]:
     """[(files_from_s, files_to_s)): the files whose hour starts in each segment.
 
-    The first segment starts at the Harp hour containing the epoch start, the
-    last ends at the epoch end.
+    In Harp time (the files are named by their Harp hour): the first segment
+    starts at the Harp hour containing the epoch start, the last ends at the epoch
+    end.
     """
     if segment_hours < 1 or int(segment_hours) != segment_hours:
         raise ValueError(f"segment_hours must be a whole number >= 1, got {segment_hours}")
     step = segment_hours * SECONDS_PER_HOUR
-    first = math.floor(epoch.clock_start_s / SECONDS_PER_HOUR) * SECONDS_PER_HOUR
-    edges = list(np.arange(first, epoch.clock_end_s, step)) + [epoch.clock_end_s]
+    start, end = epoch.harp_bounds
+    first = math.floor(start / SECONDS_PER_HOUR) * SECONDS_PER_HOUR
+    edges = list(np.arange(first, end, step)) + [end]
     return [(float(a), float(b)) for a, b in zip(edges[:-1], edges[1:]) if b > a]
 
 
@@ -265,7 +372,7 @@ def table_metadata(columns, epoch: Epoch, modality: str, extra: dict | None = No
         "pirouette:format_version": FORMAT_VERSION,
         "pirouette:modality": modality,
         "pirouette:columns": columns_metadata(columns),
-        "pirouette:epoch": epoch.to_dict(),
+        "pirouette:epoch": epoch.to_dict(behavior_clock=False),
     }
     if extra:
         meta["pirouette:info"] = extra
@@ -432,7 +539,7 @@ def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch) -> Table:
 
     columns = columns_of(parts[0])
     meta = read_metadata(parts[0])
-    meta["pirouette:epoch"] = epoch.to_dict()
+    meta["pirouette:epoch"] = epoch.to_dict(behavior_clock=False)
     info = {k: v for k, v in meta.get("pirouette:info", {}).items() if k != "files"}  # files: one segment's
     meta["pirouette:info"] = {**info, "num_segments_with_data": len(parts)}
     total = sum(pq.ParquetFile(p).metadata.num_rows for p in parts)
@@ -628,8 +735,9 @@ class Modality:
                              gap_s=float(params.get("gap_s", 1.0)))
 
     def finish_rows(self, df: pd.DataFrame, epoch: Epoch) -> pd.DataFrame:
-        """Crop to the epoch, sort, and add the common time columns."""
-        df = df[(df["harp_time_s"] >= epoch.clock_start_s) & (df["harp_time_s"] < epoch.clock_end_s)]
+        """Crop to the epoch, sort, and add the common time columns (on the spikes'
+        clock, through :meth:`Epoch.to_clock`)."""
+        df = df[epoch.in_epoch(df["harp_time_s"].to_numpy("float64"))]
         df = df.sort_values("harp_time_s", kind="stable").reset_index(drop=True)
         df["sort_time_s"] = epoch.sort_time(df["harp_time_s"])
         df["in_ephys"] = epoch.in_ephys(df["harp_time_s"])
@@ -638,6 +746,61 @@ class Modality:
 
 #: Nominal BNO055 rate (Hz); the measured median interval is 9.984 ms, with jitter
 BNO_NATIVE_HZ = 100.0
+#: The BNO055 time source (acceleration parameter ``time``), see
+#: :func:`pirouette_data.kinematics.read_bno_acceleration`
+BNO_DEFAULT_TIME = "onix_clock"
+
+
+def bno_time_source(params: dict) -> str:
+    """The acceleration ``time`` parameter, checked: ``"onix_clock"`` (default:
+    each sample's Value.Clock through the Harp sync rows' Value.HarpTime, the
+    hardware Harp time the spikes are on) or ``"seconds"`` (the file's Seconds,
+    the PC's stamp)."""
+    from pirouette_data.kinematics import BNO_TIME_SOURCES
+
+    value = params.get("time")
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return BNO_DEFAULT_TIME
+    value = str(value).strip().lower()
+    if value not in BNO_TIME_SOURCES:
+        raise ValueError(f"acceleration time must be one of {BNO_TIME_SOURCES}, got {value!r}")
+    return value
+
+
+def bno_timing_summary(sources, parts, time_source: str) -> dict:
+    """How one segment's BNO055 samples were timed (table metadata, and logged).
+
+    With ``onix_clock``: the samples timed by their ONIX clock, the files that
+    had no usable Harp sync file (their samples keep Seconds) and how far the
+    file's Seconds is from the clock-based time.
+    """
+    summary = {"source": time_source}
+    if time_source != "onix_clock":
+        summary["description"] = "Seconds: the Harp time the PC attached to each sample"
+        return summary
+    summary["description"] = ("Value.Clock (ONIX hardware clock) mapped through the hour's Harp sync "
+                              "rows (Value.Clock latched at Value.HarpTime), as the ephys samples")
+    without = [str(s) for s, p in zip(sources, parts) if len(p) and not p["timed_by_clock"].any()]
+    timed = sum(int(p["timed_by_clock"].sum()) for p in parts)
+    total = sum(len(p) for p in parts)
+    summary.update(samples=total, samples_timed_by_clock=timed, files_without_harp_sync=without)
+    diffs = [(p["logged_seconds"] - p["seconds"]).to_numpy()[p["timed_by_clock"].to_numpy()] for p in parts]
+    d = np.concatenate(diffs) * 1e3 if diffs else np.zeros(0)
+    if d.size:
+        summary["seconds_minus_clock_time_ms"] = {
+            "median": float(np.median(d)), "p1": float(np.percentile(d, 1)),
+            "p99": float(np.percentile(d, 99)), "min": float(d.min()), "max": float(d.max()),
+            "over_5_ms": int(np.sum(np.abs(d) > 5)), "over_0_5_s": int(np.sum(np.abs(d) > 500)),
+        }
+    if without:
+        log.warning(f"\tacceleration: {len(without)} BNO file(s) without a usable Harp sync file keep "
+                    f"Seconds: {[Path(s).name for s in without][:3]}")
+    if d.size:
+        s = summary["seconds_minus_clock_time_ms"]
+        log.info(f"\tacceleration: {timed:,} of {total:,} samples timed by the ONIX clock; Seconds minus "
+                 f"that: median {s['median']:+.2f} ms, 1-99 pct {s['p1']:+.2f} to {s['p99']:+.2f} ms, "
+                 f"{s['over_5_ms']:,} over 5 ms")
+    return summary
 
 
 def acceleration_downsample_hz(params: dict) -> float | None:
@@ -680,9 +843,13 @@ def bin_mean(df: pd.DataFrame, hz: float, value_columns) -> pd.DataFrame:
 class Acceleration(Modality):
     """Head-mounted BNO055 acceleration, about 100 Hz.
 
-    Every sample by default. With ``downsample_hz`` (e.g. 10), the mean of each
-    1/hz s bin on the Harp clock (a boxcar, which also low-passes). The magnitude
-    is the mean of the per-sample magnitudes, so movement does not cancel out.
+    Each sample is timed by its ONIX clock (``Value.Clock``) through the hour's
+    Harp sync rows, the hardware mapping the ephys samples get (parameter
+    ``time``: ``"onix_clock"``, the default, or ``"seconds"`` for the file's
+    Seconds). Every sample by default. With ``downsample_hz`` (e.g. 10), the mean
+    of each 1/hz s bin on the Harp clock (a boxcar, which also low-passes). The
+    magnitude is the mean of the per-sample magnitudes, so movement does not
+    cancel out.
     """
 
     name = "acceleration"
@@ -703,15 +870,18 @@ class Acceleration(Modality):
         from pirouette_data.kinematics import list_bno_chunks, read_bno_acceleration
 
         params = job["modalities"].get(self.name, {})
+        time_source = bno_time_source(params)
         root = epoch.session_s3_path
         client = get_s3_client() if root.startswith("s3://") else None
         sources = [s for s, _ in list_bno_chunks(f"{root}/{self.subdir}", s3_client=client)]
         mine = files_in_window(sources, (job["files_from_harp_s"], job["files_to_harp_s"]))
-        log.info(f"\tacceleration: {len(mine)} BNO file(s)")
+        log.info(f"\tacceleration: {len(mine)} BNO file(s), timed by {time_source}")
         if not mine:
             return None
         with ThreadPoolExecutor(max_workers=int(params.get("workers", 8))) as pool:
-            parts = list(pool.map(lambda s: read_bno_acceleration(s, s3_client=client), mine))
+            parts = list(pool.map(lambda s: read_bno_acceleration(s, s3_client=client, time=time_source),
+                                  mine))
+        timing = bno_timing_summary(mine, parts, time_source)
         acc = pd.concat(parts, ignore_index=True)
         x, y, z = (acc[c].to_numpy("float64") for c in ("x", "y", "z"))
         df = pd.DataFrame({
@@ -724,7 +894,7 @@ class Acceleration(Modality):
         hz = acceleration_downsample_hz(params)
         if hz is not None:
             # Crop the samples to the epoch first, so edge bins hold only epoch samples
-            df = df[(df["harp_time_s"] >= epoch.clock_start_s) & (df["harp_time_s"] < epoch.clock_end_s)]
+            df = df[epoch.in_epoch(df["harp_time_s"].to_numpy("float64"))]
             df = bin_mean(df, hz, [c.name for c in self.columns])
         df = self.finish_rows(df, epoch)
         if df.empty:
@@ -733,7 +903,8 @@ class Acceleration(Modality):
         return write_part(df, path, self.all_columns, epoch, self.name,
                           {"files": [str(s) for s in mine], "downsample_hz": hz,
                            "sampling": "every sample" if hz is None else f"mean of 1/{hz:g} s bins, "
-                                       "stamped at the bin center"})
+                                       "stamped at the bin center",
+                           "timing": timing})
 
     def plot(self, table, epoch, path, params):
         hz = acceleration_downsample_hz(params)
@@ -919,7 +1090,9 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
     if unknown:
         raise ValueError(f"Unknown modalities {unknown}; known: {sorted(MODALITIES)}")
     if "acceleration" in modalities:
-        acceleration_downsample_hz(modalities["acceleration"])  # fail here, not in every instance
+        # Fail here, not in every instance
+        acceleration_downsample_hz(modalities["acceleration"])
+        bno_time_source(modalities["acceleration"])
     jobs = {}
     for p in find_files(data_dir, "job*.json"):
         try:
@@ -936,11 +1109,20 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
             log.warning(f"{p.name}: no job json for {ts.get('recording_name')}; skipped")
             continue
         epoch = epoch_from_alignment(ts, job["session_name"], job["session_s3_path"], p.name)
+        if epoch.behavior_clock is None and not spikes_on_harp_time(ts):
+            log.warning(
+                f"{p.name}: behavior stays on Harp time ({ts.get('behavior_time_base_note') or 'no behavior_clock'}"
+                "), but the spikes' clock is not Harp time (time base "
+                f"{ts.get('time_base', ts.get('timestamp_source', {}).get('kind', 'times_seg0'))}): they can "
+                "differ by tens of ms, more in some hours. Rerun the timestamp alignment with time base harp"
+            )
         known = epochs.get(epoch.session_name)
         if known is None:
             epochs[epoch.session_name] = epoch
         elif (abs(known.clock_start_s - epoch.clock_start_s) > 1e-6
-              or abs(known.clock_end_s - epoch.clock_end_s) > 1e-6):
+              or abs(known.clock_end_s - epoch.clock_end_s) > 1e-6
+              or known.behavior_time_base != epoch.behavior_time_base
+              or known.behavior_clock != epoch.behavior_clock):
             raise RuntimeError(f"{p.name}: its epoch differs from {known.source} in the same session")
         else:
             known.recording_names += epoch.recording_names
@@ -951,6 +1133,15 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
         log.info(f"{epoch.session_name}: {harp_iso(epoch.clock_start_s)} to {harp_iso(epoch.clock_end_s)} "
                  f"({epoch.duration_s / 3600:.2f} h clock, {len(epoch.invalid_intervals_s)} ephys gap/filler "
                  f"interval(s)) -> {len(windows)} segment(s) of {segment_hours} h")
+        if epoch.behavior_clock is not None:
+            offset = np.subtract(epoch.behavior_clock["clock_s"], epoch.behavior_clock["harp_s"])
+            log.info(f"\tBehavior converted to the spikes' clock: spikes' clock minus Harp time median "
+                     f"{np.median(offset) * 1e3:+.1f} ms, range {offset.min() * 1e3:+.1f} to "
+                     f"{offset.max() * 1e3:+.1f} ms")
+        elif epoch.behavior_time_base == "spikes":
+            log.info("\tBehavior Harp time used as is (the spikes' clock is Harp time)")
+        else:
+            log.info("\tBehavior Harp time used as is: NOT the spikes' clock (see the warning above)")
         for i, (a, b) in enumerate(windows):
             job = {"format_version": FORMAT_VERSION, "session_name": epoch.session_name,
                    "segment_index": i, "num_segments": len(windows), "segment_hours": segment_hours,

@@ -1000,9 +1000,14 @@ def _read_bno_bytes(
         return handle.read(max_bytes) if max_bytes else handle.read()
 
 
+#: BNO055 time sources (:func:`read_bno_acceleration`)
+BNO_TIME_SOURCES = ("seconds", "onix_clock")
+
+
 def read_bno_acceleration(
     source: str | Path,
     s3_client: "S3Client | None" = None,
+    time: str = "seconds",
 ) -> pd.DataFrame:
     """Load Harp time and X/Y/Z acceleration from one BNO055 csv.
 
@@ -1012,30 +1017,181 @@ def read_bno_acceleration(
         Local path or ``s3://`` URI of one ``OnixBNO055Data_<timestamp>.csv``.
     s3_client:
         Optional pre-built S3 client (only used for ``s3://`` sources).
+    time:
+        Where ``seconds`` comes from:
+
+        * ``"seconds"`` (default): the file's ``Seconds``, the Harp time the PC
+          attached when it handled the sample (the latest value of the White
+          Rabbit's 500 Hz counter): 2 ms steps, late by the PC's delay, and
+          occasionally exactly 1 s early or 5-40 ms off.
+        * ``"onix_clock"``: the sample's ``Value.Clock`` (the ONIX hardware
+          clock it was read at) mapped through the hour's Harp sync file
+          (``Value.Clock`` latched at each ``Value.HarpTime`` second) by
+          :func:`onix_clock_to_harp`: the hardware Harp time, the same mapping
+          the ephys samples get. Files without a usable sync file keep
+          ``Seconds`` (column ``timed_by_clock`` False).
 
     Returns
     -------
     pandas.DataFrame
         Columns ``seconds`` (Harp time, float64), ``x``, ``y``, ``z``
         (acceleration as recorded by the sensor, m/s^2 by default - see
-        :data:`ACCEL_UNIT`). Rows with unparsable values are dropped.
+        :data:`ACCEL_UNIT`) and ``clock`` (``Value.Clock``, int64, -1 if
+        unreadable). With ``time="onix_clock"`` also ``logged_seconds`` (the
+        file's ``Seconds``) and ``timed_by_clock`` (bool). Rows with unparsable
+        values are dropped.
     """
-    return parse_bno_acceleration(_read_bno_bytes(str(source), s3_client))
+    if time not in BNO_TIME_SOURCES:
+        raise ValueError(f"time must be one of {BNO_TIME_SOURCES}, got {time!r}")
+    acc = parse_bno_acceleration(_read_bno_bytes(str(source), s3_client))
+    if time == "seconds":
+        return acc
+    acc["logged_seconds"] = acc["seconds"]
+    sync = None
+    for candidate in harp_sync_sources(source):
+        sync = read_harp_sync(candidate, s3_client)
+        if sync is not None:
+            break
+    harp = onix_clock_to_harp(acc["clock"].to_numpy(), sync)
+    timed = np.isfinite(harp)
+    acc["seconds"] = np.where(timed, harp, acc["logged_seconds"].to_numpy())
+    acc["timed_by_clock"] = timed
+    return acc
 
 
 def parse_bno_acceleration(raw: bytes) -> pd.DataFrame:
-    """Parse the raw bytes of one BNO055 csv (see :func:`read_bno_acceleration`)."""
-    # Pad to a fixed width so ragged rows (variable-length calibration flags) parse.
-    table = pd.read_csv(
-        io.BytesIO(raw),
-        header=None,
-        skiprows=1,
-        names=range(_BNO_MAX_FIELDS),
-        low_memory=False,
-    )
-    out = table[[_BNO_SECONDS_IDX, *_BNO_ACCEL_IDX]].apply(pd.to_numeric, errors="coerce")
-    out.columns = ["seconds", "x", "y", "z"]
-    return out.dropna().reset_index(drop=True)
+    """Parse the raw bytes of one BNO055 csv (see :func:`read_bno_acceleration`).
+
+    Fields are taken by position: ``Value.Calibration`` is written unquoted with
+    a variable number of comma-separated flags, so ``Seconds`` and the
+    accelerations are counted from the start of the row and ``Value.Clock``
+    (second to last) from its end. A last row cut off mid-write (no line end)
+    is dropped.
+    """
+    text = raw.decode(errors="replace")
+    lines = text.splitlines()[1:]
+    if lines and not text.endswith(("\n", "\r")):
+        lines = lines[:-1]
+    rows = pd.Series([line for line in lines if line.strip()], dtype=object)
+    columns = ["seconds", "x", "y", "z", "clock"]
+    if rows.empty:
+        out = pd.DataFrame({c: pd.Series(dtype="float64") for c in columns[:4]})
+        out["clock"] = pd.Series(dtype="int64")
+        return out
+    last = max(_BNO_ACCEL_IDX)
+    head = rows.str.split(",", n=last + 1, expand=True).reindex(columns=range(last + 2))
+    tail = rows.str.rsplit(",", n=2, expand=True).reindex(columns=range(3))
+
+    def number(column):
+        return pd.to_numeric(column, errors="coerce")
+
+    out = pd.DataFrame({
+        "seconds": number(head[_BNO_SECONDS_IDX]),
+        **{axis: number(head[i]) for axis, i in zip("xyz", _BNO_ACCEL_IDX)},
+    })
+    # Value.Clock: an integer tick count (up to ~1e15, exact as float64)
+    clock = number(tail[1])
+    out = out.dropna()
+    clock = clock.loc[out.index].to_numpy("float64")
+    out["clock"] = np.where(np.isfinite(clock) & (clock > 0), clock, -1).astype("int64")
+    return out[columns].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# ONIX clock -> Harp time (Harp sync files)
+# ---------------------------------------------------------------------------
+#: Hourly ONIX Harp sync files: about one row per Harp second, the ONIX clock
+#: (``Value.Clock``) latched in hardware at the Harp second ``Value.HarpTime``.
+#: Written to ``behavior/`` and ``ecephys/`` (same Value.Clock and Value.HarpTime).
+HARP_SYNC_PREFIX = "OnixHarpSyncData"
+
+
+def harp_sync_sources(bno_source: str | Path) -> list[str]:
+    """The Harp sync files that can time one BNO055 file, in order of preference.
+
+    Same hour stamp, in ``<session>/behavior/OnixHarpSyncData/`` (next to
+    ``OnixBNO055Data/``) and then ``<session>/ecephys/OnixHarpSyncData/`` (the
+    copy the timestamp alignment maps the ephys clock through).
+    """
+    source = str(bno_source).replace("\\", "/")
+    folder, name = source.rsplit("/", 1)
+    if not name.startswith(f"{BNO_FILE_PREFIX}_"):
+        return []
+    sync_name = HARP_SYNC_PREFIX + name[len(BNO_FILE_PREFIX):]
+    parent = folder.rsplit("/", 1)[0]  # <session>/behavior
+    candidates = [f"{parent}/{HARP_SYNC_PREFIX}/{sync_name}"]
+    if parent.rsplit("/", 1)[-1] == "behavior":
+        candidates.append(f"{parent.rsplit('/', 1)[0]}/ecephys/{HARP_SYNC_PREFIX}/{sync_name}")
+    return candidates
+
+
+def read_harp_sync(
+    source: str | Path,
+    s3_client: "S3Client | None" = None,
+) -> pd.DataFrame | None:
+    """``clock`` (Value.Clock) and ``harp_time`` (Value.HarpTime) of one sync file.
+
+    Complete rows only, sorted by clock with repeated clocks dropped (as the
+    timestamp alignment reads them). ``None`` if the file is missing or has
+    fewer than two such rows.
+    """
+    try:
+        raw = _read_bno_bytes(str(source), s3_client)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:  # botocore NoSuchKey / ClientError
+        if type(exc).__name__ in ("NoSuchKey", "ClientError"):
+            return None
+        raise
+    lines = raw.decode(errors="replace").splitlines()
+    if not lines:
+        return None
+    header = lines[0].strip().split(",")
+    if not {"Value.Clock", "Value.HarpTime"} <= set(header):
+        return None
+    c, h = header.index("Value.Clock"), header.index("Value.HarpTime")
+    rows = []
+    for line in lines[1:]:
+        fields = line.split(",")
+        if len(fields) != len(header):
+            continue  # a row cut off mid-write
+        try:
+            rows.append((float(fields[c]), float(fields[h])))
+        except ValueError:
+            continue
+    if len(rows) < 2:
+        return None
+    table = np.array(rows)
+    table = table[np.argsort(table[:, 0], kind="stable")]
+    table = table[np.r_[True, np.diff(table[:, 0]) > 0]]
+    if len(table) < 2:
+        return None
+    return pd.DataFrame({"clock": table[:, 0], "harp_time": table[:, 1]})
+
+
+def onix_clock_to_harp(clock, sync: pd.DataFrame | None) -> np.ndarray:
+    """Harp time (s) of ONIX clock values, through one hour's Harp sync rows.
+
+    Linear between the rows; before the first and after the last, extrapolated
+    at the hour's rate (Harp seconds per tick, first to last row). This is the
+    mapping the timestamp alignment applies to the ephys clock (time base harp),
+    so samples timed this way share the spikes' clock exactly. NaN where the
+    clock is missing (<= 0) or there is no sync table.
+    """
+    clock = np.asarray(clock, dtype="float64")
+    out = np.full(clock.shape, np.nan)
+    if sync is None or len(sync) < 2:
+        return out
+    c = sync["clock"].to_numpy("float64")
+    h = sync["harp_time"].to_numpy("float64")
+    rate = (h[-1] - h[0]) / (c[-1] - c[0])
+    ok = clock > 0
+    x = clock[ok]
+    y = np.interp(x, c, h)
+    y = np.where(x < c[0], h[0] + (x - c[0]) * rate, y)
+    y = np.where(x > c[-1], h[-1] + (x - c[-1]) * rate, y)
+    out[ok] = y
+    return out
 
 
 def first_bno_seconds(

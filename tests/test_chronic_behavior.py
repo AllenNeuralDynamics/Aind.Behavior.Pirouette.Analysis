@@ -52,6 +52,74 @@ def test_in_ephys_and_sort_time():
     assert ep.sort_time(t)[1] == 0.0
 
 
+LAG = 0.025  # spikes' clock minus Harp time (times_seg0 built from the sync rows' logging time)
+
+
+def _alignment_on_spikes():
+    """_alignment() plus a behavior_clock: the spikes' clock runs LAG behind Harp time,
+    2 * LAG in the second hour."""
+    ts = _alignment()
+    clock = np.asarray(ts["mapping"]["clock_s"])
+    harp = clock - np.array([LAG, LAG, 2 * LAG, 2 * LAG])
+    ts["behavior_time_base"] = "spikes"
+    ts["behavior_clock"] = {"harp_start_s": float(harp[0]), "harp_end_s": float(harp[-1]),
+                            "harp_s": harp.tolist(), "clock_s": clock.tolist()}
+    return ts
+
+
+def test_behavior_on_the_spikes_clock():
+    ep = cb.epoch_from_alignment(_alignment_on_spikes(), "s", "s3://bucket/s", "ts.json")
+    assert ep.behavior_time_base == "spikes"
+    assert ep.harp_bounds == pytest.approx((T0 - LAG, T0 + 9.999 + 3600.0 - 2 * LAG + 0.001))
+    # The sort's first sample is at Harp time T0 - LAG; outside the points the offset holds
+    harp = np.array([T0 - LAG, T0 + 1.0 - LAG, T0 - 10.0, T0 + 3609.999 - 2 * LAG + 5.0])
+    assert ep.to_clock(harp) == pytest.approx([T0, T0 + 1.0, T0 - 10.0 + LAG, T0 + 3614.999])
+    assert ep.sort_time(harp)[:2] == pytest.approx([0.0, 1.0])
+    # Kept or dropped, and in_ephys, on the spikes' clock: the first sample is at Harp T0 - LAG
+    assert ep.in_epoch(np.array([T0 - 2 * LAG, T0 - LAG, T0])).tolist() == [False, True, True]
+    assert ep.in_ephys(np.array([T0 + 4.999 - LAG, T0 + 100.0])).tolist() == [True, False]
+    # Files are picked in Harp time
+    assert cb.segment_windows(ep, 1)[-1][1] == ep.harp_bounds[1]
+
+
+def test_behavior_clock_not_in_table_metadata():
+    ep = cb.epoch_from_alignment(_alignment_on_spikes(), "s", "s3://bucket/s", "ts.json")
+    assert cb.Epoch.from_dict(json.loads(json.dumps(ep.to_dict()))).behavior_clock == ep.behavior_clock
+    compact = ep.to_dict(behavior_clock=False)
+    assert compact["behavior_clock"]["num_points"] == 4
+    with pytest.raises(ValueError):
+        cb.Epoch.from_dict(compact)
+
+
+def test_spikes_on_harp_time_need_no_conversion():
+    ts = {**_alignment(), "time_base": "harp", "behavior_time_base": "spikes"}
+    ep = cb.epoch_from_alignment(ts, "s", "s3://bucket/s", "ts.json")
+    assert ep.behavior_time_base == "spikes" and ep.behavior_clock is None
+    assert ep.to_clock(np.array([T0 + 1.5])).tolist() == [T0 + 1.5]
+    assert cb.spikes_on_harp_time(ts)
+    assert not cb.spikes_on_harp_time({**ts, "time_base": "seconds"})
+    # Older files: from the timestamp source
+    assert cb.spikes_on_harp_time({"timestamp_source": {"kind": "onix_clock", "time_column": "Value.HarpTime"}})
+    assert not cb.spikes_on_harp_time({"timestamp_source": {"kind": "times_seg0"}})
+
+
+def test_harp_time_base_is_the_identity():
+    ep = _epoch()
+    assert ep.behavior_time_base == "harp" and ep.behavior_clock is None
+    t = np.array([T0, T0 + 1.5])
+    assert ep.to_clock(t).tolist() == t.tolist()
+    assert ep.harp_bounds == (ep.clock_start_s, ep.clock_end_s)
+
+
+def test_finish_rows_on_the_spikes_clock():
+    ep = cb.epoch_from_alignment(_alignment_on_spikes(), "s", "s3://bucket/s", "ts.json")
+    harp = np.array([T0 + 2.0, T0 - 2 * LAG, T0 - LAG, T0 + 3605.0])
+    out = cb.Modality("x").finish_rows(pd.DataFrame({"harp_time_s": harp, "v": [1, 2, 3, 4]}), ep)
+    assert out["v"].tolist() == [3, 1, 4]  # T0 - 2 * LAG is before the sort's first sample
+    assert out["harp_time_s"].tolist() == [T0 - LAG, T0 + 2.0, T0 + 3605.0]
+    assert out["sort_time_s"].to_numpy() == pytest.approx([0.0, 2.0 + LAG, 3605.0 + 2 * LAG])
+
+
 def test_segment_windows_whole_hours():
     ep = _epoch()
     windows = cb.segment_windows(ep, 1)
@@ -173,3 +241,20 @@ def test_run_segment_writes_flat_and_collector_finds_it(tmp_path, monkeypatch):
     parts, empty = cb.segment_parts(results, "s")["fake_metric"]
     assert [p.name for p in parts] == ["s_fake_metric_segment0000.parquet"]
     assert [p.name for p in empty] == ["s_fake_metric_segment0001_EMPTY.txt"]
+
+
+def test_bno_time_source_parameter():
+    assert cb.bno_time_source({}) == "onix_clock"
+    assert cb.bno_time_source({"time": " Seconds "}) == "seconds"
+    with pytest.raises(ValueError):
+        cb.bno_time_source({"time": "harp"})
+
+
+def test_bno_timing_summary():
+    part = pd.DataFrame({"seconds": [10.0, 11.0, 12.0], "logged_seconds": [10.001, 10.0, 12.0],
+                         "timed_by_clock": [True, True, False]})
+    s = cb.bno_timing_summary(["a.csv", "b.csv"], [part, part.assign(timed_by_clock=False)], "onix_clock")
+    assert s["samples"] == 6 and s["samples_timed_by_clock"] == 2
+    assert s["files_without_harp_sync"] == ["b.csv"]
+    assert s["seconds_minus_clock_time_ms"]["over_0_5_s"] == 1
+    assert cb.bno_timing_summary([], [], "seconds")["source"] == "seconds"
