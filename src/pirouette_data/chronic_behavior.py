@@ -530,14 +530,15 @@ def segment_parts(data_dir: Path, session_name: str) -> dict[str, tuple[list[Pat
             for name, (parts, empty) in sorted(found.items())}
 
 
-def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch) -> Table:
+def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch, sum_info=()) -> Table:
     """Segment parts, in segment order, into one parquet + npy at *stem*.
 
     Segments are consecutive blocks of hours and each part is in time order, so
     appending the parts in segment order gives the whole epoch in time order (a
     part that starts before the previous one ended is sorted and reported). The
     columns are the parts' own. Written one part at a time: memory holds one
-    segment.
+    segment. The table's ``pirouette:info`` is the first part's, with the
+    counters named in *sum_info* summed over all parts.
     """
     import pyarrow.parquet as pq
 
@@ -545,6 +546,9 @@ def concatenate_segments(parts: list[Path], stem: Path, epoch: Epoch) -> Table:
     meta = read_metadata(parts[0])
     meta["pirouette:epoch"] = epoch.to_dict(behavior_clock=False)
     info = {k: v for k, v in meta.get("pirouette:info", {}).items() if k != "files"}  # files: one segment's
+    if sum_info:
+        infos = [read_metadata(p).get("pirouette:info", {}) for p in parts]
+        info.update({k: sum(int(i.get(k) or 0) for i in infos) for k in sum_info})
     meta["pirouette:info"] = {**info, "num_segments_with_data": len(parts)}
     total = sum(pq.ParquetFile(p).metadata.num_rows for p in parts)
     stem.parent.mkdir(parents=True, exist_ok=True)
@@ -721,6 +725,8 @@ class Modality:
     columns: tuple = ()
     #: Collector order (lowest first): a modality whose plot reads another's table goes after it
     order = 0
+    #: Per-segment counters in ``pirouette:info`` that the collector sums over the segments
+    summed_info: tuple = ()
 
     def __init__(self, name: str | None = None):
         if name is not None:
@@ -1101,6 +1107,7 @@ class Poke(Modality):
     subdir = "behavior/DelphiController"
     #: Collected after luminance: the plot shows its light state
     order = 1
+    summed_info = ("pokes_dropped_no_beam_break",)
     columns = (
         Column("event", "str", "Event", "",
                "'poke' (registered poke), 'initial' (odor delivered last before the epoch) "
