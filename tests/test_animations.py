@@ -92,11 +92,14 @@ def test_prepare_units_invert_depth():
 
 def test_pick_scale_bar():
     assert anim.pick_scale_bar(0.01) == (0.001, "1 ms")   # 10 ms view -> 1 ms bar
-    assert anim.pick_scale_bar(0.5) == (0.001, "1 ms")
+    assert anim.pick_scale_bar(0.05) == (0.001, "1 ms")
+    assert anim.pick_scale_bar(0.5) == (0.1, "100 ms")
     assert anim.pick_scale_bar(5.0) == (1.0, "1 s")
     assert anim.pick_scale_bar(120.0) == (60.0, "1 min")
-    assert anim.pick_scale_bar(7200.0) == (3600.0, "1 hour")
-    assert anim.pick_scale_bar(129600.0) == (36000.0, "10 hours")
+    assert anim.pick_scale_bar(7200.0) == (3600.0, "1 hr")
+    assert anim.pick_scale_bar(129600.0) == (36000.0, "10 hrs")
+    assert anim.pick_scale_bar(400000.0) == (360000.0, "100 hrs")
+    assert anim.pick_scale_bar(1e-4) == (0.001, "1 ms")   # below the smallest: the smallest
 
 
 def test_x_axis_unit_changes_with_zoom():

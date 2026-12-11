@@ -18,7 +18,9 @@ Pipeline (Code Ocean)::
   - acceleration (BNO055, on the ONIX headstage): each sample's own
     ``Value.Clock`` through the same sync rows (parameter ``time``, default
     ``"onix_clock"``), so it lands exactly on the spikes' clock;
-  - luminance (camera): the Output Expander's timestamp of the frame's trigger.
+  - luminance (camera): the Output Expander's timestamp of the frame's trigger;
+  - poke (Delphi controller): the controller's own Harp timestamp of each
+    register event (poke, beam break, valve state).
 
   The files' ``Seconds`` columns are the Harp time the PC attached when it
   handled each row: the same clock, late by a delay that differs per stream (for
@@ -38,8 +40,10 @@ Pipeline (Code Ocean)::
   modality found in those names: lists the segment parts in segment order
   (:func:`segment_parts`), concatenates them into the modality's folder
   (:func:`concatenate_segments`), applies the modality's own step to the whole
-  table (:meth:`Modality.finalize`; luminance: normalization and the light state)
-  and plots it (:meth:`Modality.plot`). Parts of a modality with no registered
+  table (:meth:`Modality.finalize`; luminance: normalization and the light state;
+  poke: the poke table, odor changes and poke rate) and plots it
+  (:meth:`Modality.plot`), in :attr:`Modality.order` (poke after luminance, whose
+  light state its plot shows). Parts of a modality with no registered
   class get the generic steps: no finalize, an envelope plot.
 
 Table format (every modality, parquet and npy alike)
@@ -108,7 +112,7 @@ TIME_COLUMNS = (
     Column("harp_time_s", "float64", "Harp time", "s",
            "Harp clock, seconds since 1904-01-01 UTC, timed in hardware (acceleration: the sample's "
            "ONIX Value.Clock through the Harp sync rows' Value.HarpTime; luminance: the Output "
-           "Expander timestamp of the frame's trigger)"),
+           "Expander timestamp of the frame's trigger; poke: the Delphi controller's event timestamp)"),
     Column(
         "sort_time_s", "float64", "Sort time", "s",
         "Seconds since the sort's first ephys sample, on the spikes' time base: harp_time_s "
@@ -715,6 +719,8 @@ class Modality:
 
     name = ""
     columns: tuple = ()
+    #: Collector order (lowest first): a modality whose plot reads another's table goes after it
+    order = 0
 
     def __init__(self, name: str | None = None):
         if name is not None:
@@ -1070,7 +1076,247 @@ class Luminance(Modality):
         return {"gaps": len(gaps), "gap_total_s": float(sum(b - a for a, b in gaps))}
 
 
-MODALITIES: dict[str, Modality] = {m.name: m for m in (Acceleration(), Luminance())}
+class Poke(Modality):
+    """Nose pokes and odor delivery from the Delphi controller (see :mod:`pirouette_data.pokes`).
+
+    Each segment reads the controller's register files of its hours (plus an hour
+    on each side, so a poke at an hour boundary gets its beam release and valve
+    events) and writes one row per event: ``event`` "poke" (a registered poke),
+    "initial" (segment 0: the odor delivered last before the epoch, stamped just
+    after its start) or "recording" (a run of controller heartbeats, from
+    ``harp_time_s`` to ``end_harp_s``, clipped to the segment). The collector's
+    :meth:`finalize` splits them into the poke table, the odor changes (the
+    first delivery of each new odor: when the mouse first got it), the controller
+    outages (the epoch not covered by heartbeat runs) and the poke rate over the
+    whole epoch (blank during outages).
+
+    Parameters (``job["modalities"]["poke"]``): ``fluidics_version`` (v1, v2),
+    ``experiment_type`` (seinfeld: skipped; bonhoeffer; oddball), ``odor_mapping``
+    (``"<valve>_<odor name>, ..."``), ``tau_s`` (rate decay time constant),
+    ``rate_step_s`` (rate grid spacing), ``outage_gap_s`` (heartbeat gap counted
+    as an outage), ``workers``.
+    """
+
+    name = "poke"
+    subdir = "behavior/DelphiController"
+    #: Collected after luminance: the plot shows its light state
+    order = 1
+    columns = (
+        Column("event", "str", "Event", "",
+               "'poke' (registered poke), 'initial' (odor delivered last before the epoch) "
+               "or 'recording' (heartbeat run)"),
+        Column("end_harp_s", "float64", "End", "s", "Recording rows: end of the heartbeat run (Harp time)"),
+        Column("poke_duration_s", "float64", "Poke duration", "s",
+               "Beam break duration around the registered poke (RawPokeState 1 -> 0)"),
+        Column("final_valve_open_s", "float64", "Final valve open", "s",
+               "How long the final valve was open for this poke: the odor delivery time "
+               "(NaN when no odor was delivered)"),
+        Column("odor_valve", "int64", "Odor valve", "",
+               "ValveState bit of the odor valve delivered (0-based; -1: none). Odor change: the new odor"),
+        Column("odor_name", "str", "Odor", "", "Odor name from the odor mapping ('valve<N>' if unmapped)"),
+    )
+    poke_columns = columns[2:]
+    rate_columns = (
+        Column("poke_rate_per_min", "float64", "Poke rate", "pokes/min",
+               "Causal exponential-kernel poke rate: each poke adds 1/tau, decaying with time "
+               "constant tau (pirouette:info tau_s); NaN while the controller was not logging"),
+        Column("odor_valve", "int64", "Odor valve", "",
+               "Odor delivered last at this time: the odor since its first delivery (-1: none yet)"),
+        Column("odor_name", "str", "Odor", "", "Odor delivered last at this time"),
+    )
+    change_columns = columns[4:]
+    outage_columns = (
+        Column("end_harp_s", "float64", "Outage end", "s", "End of the outage (Harp time; start: harp_time_s)"),
+        Column("end_sort_time_s", "float64", "Outage end", "s", "End of the outage (sort time)"),
+        Column("duration_s", "float64", "Outage duration", "s",
+               "Time without a controller heartbeat (Harp core register 8, 1 Hz)"),
+    )
+
+    def compute_segment(self, job, epoch, out_dir):
+        from pirouette_data import pokes
+        from pirouette_data.ingestion import get_s3_client
+
+        p = pokes.poke_params(job["modalities"].get(self.name, {}))
+        if p["experiment_type"] in pokes.SKIP_EXPERIMENTS:
+            log.info(f"\tpoke: experiment type {p['experiment_type']}: no poke analyses")
+            return None
+        layout, mapping = pokes.FLUIDICS[p["fluidics_version"]], p["odor_mapping"]
+        root = epoch.session_s3_path
+        client = get_s3_client() if root.startswith("s3://") else None
+        device_dir = f"{root}/{self.subdir}"
+        files = pokes.list_register_files(device_dir, s3_client=client)
+        if not files:
+            log.warning(f"\tWARNING poke: no {pokes.DEVICE} register files in {device_dir}: "
+                        "poke analyses skipped")
+            return None
+        lo, hi = job["files_from_harp_s"], job["files_to_harp_s"]
+        context = (lo - SECONDS_PER_HOUR, hi + SECONDS_PER_HOUR)
+        first = job["segment_index"] == 0
+        regs = {}
+        for name in pokes.REGISTERS:
+            # Segment 0 reads every earlier poke and valve file: the odor delivered last
+            # before the epoch.
+            # The heartbeat is only needed in the segment's own hours.
+            window = ((lo, hi) if name == "Heartbeat" else (-np.inf, context[1]) if first else context)
+            mine = files_in_window(files.get(name, []), window)
+            regs[name] = pokes.read_register(mine, name, s3_client=client, workers=int(p.get("workers", 8)))
+        log.info(f"\tpoke: {', '.join(f'{n} {len(df):,}' for n, df in regs.items())} events "
+                 f"(fluidics {layout.name})")
+
+        all_pokes = pokes.extract_pokes(regs["ValveState"], regs["PokeState"], regs["RawPokeState"], layout, mapping)
+        dropped_t = np.asarray(all_pokes.attrs.get("dropped_t", []))
+        dropped = int(((dropped_t >= lo) & (dropped_t < hi)).sum())
+        if dropped:
+            log.info(f"\tpoke: {dropped} PokeState = 1 event(s) outside any beam break dropped")
+        ev = all_pokes[(all_pokes["harp_time_s"] >= lo) & (all_pokes["harp_time_s"] < hi)].assign(event="poke")
+        extra = []
+        if first:
+            # The odor delivered last before the epoch, stamped just after its start
+            start = epoch.harp_bounds[0]
+            delivered = all_pokes[(all_pokes["harp_time_s"] < start) & (all_pokes["odor_valve"] >= 0)]
+            if len(delivered):
+                last = delivered.iloc[-1]
+                extra.append(pd.DataFrame({"harp_time_s": [start + 1e-3], "event": ["initial"],
+                                           "odor_valve": [int(last["odor_valve"])],
+                                           "odor_name": [last["odor_name"]]}))
+        df = pd.concat([ev, *extra], ignore_index=True)
+        for col in ("end_harp_s", "poke_duration_s", "final_valve_open_s"):
+            df[col] = df[col] if col in df else np.nan
+        df = self.finish_rows(df, epoch)
+
+        # Heartbeat runs, clipped to the segment and the epoch (timed at their start)
+        h_start, h_end = epoch.harp_bounds
+        runs = pokes.recording_runs(regs["Heartbeat"]["t"], p["outage_gap_s"])
+        runs = np.clip(runs, max(lo, h_start), min(hi, h_end))
+        runs = runs[runs[:, 1] > runs[:, 0]]
+        if len(runs):
+            rec = pd.DataFrame({"harp_time_s": runs[:, 0], "end_harp_s": runs[:, 1], "event": "recording",
+                                "poke_duration_s": np.nan, "final_valve_open_s": np.nan,
+                                "odor_valve": pokes.NO_ODOR, "odor_name": ""})
+            rec["sort_time_s"] = epoch.sort_time(rec["harp_time_s"])
+            rec["in_ephys"] = epoch.in_ephys(rec["harp_time_s"])
+            df = pd.concat([df, rec], ignore_index=True).sort_values("harp_time_s", kind="stable")
+            df = df.reset_index(drop=True)
+        if df.empty:
+            return None
+        n_pokes = int((df["event"] == "poke").sum())
+        delivered = int(((df["event"] == "poke") & (df["odor_valve"] >= 0)).sum())
+        if n_pokes and not delivered:
+            log.warning(f"\tWARNING poke: none of {n_pokes} pokes opened the final valve (bit "
+                        f"{layout.final_valve}) with an odor valve: is fluidics {layout.name} right?")
+        path = out_dir / f"{part_name(epoch.session_name, self.name, job['segment_index'])}{PART_SUFFIX}"
+        info = {"fluidics_version": layout.name, "experiment_type": p["experiment_type"],
+                "odor_mapping": {str(k): v for k, v in mapping.items()},
+                "pokes": n_pokes, "pokes_with_odor": delivered, "pokes_dropped_no_beam_break": dropped,
+                "files": [s for name in pokes.REGISTERS for s in files_in_window(files.get(name, []), (lo, hi))]}
+        return write_part(df, path, self.all_columns, epoch, self.name, info)
+
+    def _stems(self, table: Table) -> dict[str, Path]:
+        stem = table.parquet_path.parent / table.parquet_path.stem
+        return {"pokes": stem, "rate": stem.parent / f"{stem.name}_rate",
+                "changes": stem.parent / f"{stem.name}_odor_changes",
+                "outages": stem.parent / f"{stem.name}_controller_outages"}
+
+    def finalize(self, table, epoch, params, out_dir):
+        """Split the events into the poke table (rewritten at the table's stem), the
+        odor changes (``_odor_changes``), the controller outages
+        (``_controller_outages``: the epoch not covered by heartbeat runs) and the
+        poke rate on a regular grid over the epoch with the odor delivered last at each
+        time (``_rate``; NaN during outages)."""
+        from pirouette_data import pokes
+
+        p = pokes.poke_params(params)
+        df = table.read()
+        event = df["event"]
+        poke_df = df[event == "poke"].sort_values("harp_time_s", kind="stable").reset_index(drop=True)
+        # Odor changes: the first delivery of each new odor (the first row: the odor
+        # delivered last before the epoch, at its start)
+        initial = df[event == "initial"]
+        init_valve = int(initial["odor_valve"].iloc[0]) if len(initial) else pokes.NO_ODOR
+        changes = pokes.delivered_odor_changes(poke_df, init_valve)
+        if len(initial):
+            changes = pd.concat([initial[["harp_time_s", "odor_valve", "odor_name"]], changes], ignore_index=True)
+        changes = self.finish_rows(changes, epoch)
+        rec = df[event == "recording"]
+
+        start, end = epoch.harp_bounds
+        notes = []
+        if len(rec):
+            runs = rec[["harp_time_s", "end_harp_s"]].to_numpy("float64")
+            gaps = pokes.outages(runs, start, end, p["outage_gap_s"])
+        else:  # no heartbeat register in the data: outages unknown, none drawn
+            gaps = np.zeros((0, 2))
+            notes.append(f"no {pokes.DEVICE} heartbeat (register 8): controller outages unknown")
+        outage = pd.DataFrame({"harp_time_s": gaps[:, 0], "end_harp_s": gaps[:, 1],
+                               "duration_s": gaps[:, 1] - gaps[:, 0]})
+        outage["sort_time_s"] = epoch.sort_time(outage["harp_time_s"])
+        outage["end_sort_time_s"] = epoch.sort_time(outage["end_harp_s"])
+        outage["in_ephys"] = epoch.in_ephys(outage["harp_time_s"])
+
+        step = p["rate_step_s"]
+        grid = np.arange(math.ceil(start / step) * step, end, step)
+        rate = pd.DataFrame({"harp_time_s": grid})
+        rate["poke_rate_per_min"] = 60.0 * pokes.exponential_rate(poke_df["harp_time_s"], grid, p["tau_s"])
+        rate.loc[pokes.in_intervals(grid, gaps), "poke_rate_per_min"] = np.nan
+        rate["odor_valve"], rate["odor_name"] = pokes.odor_at(grid, changes)
+        rate = self.finish_rows(rate, epoch)
+
+        info = {**table.metadata().get("pirouette:info", {}), "tau_s": p["tau_s"], "rate_step_s": step,
+                "outage_gap_s": p["outage_gap_s"],
+                "fluidics_version": p["fluidics_version"], "experiment_type": p["experiment_type"],
+                "odor_mapping": {str(k): v for k, v in p["odor_mapping"].items()},
+                "pokes": len(poke_df), "pokes_with_odor": int((poke_df["odor_valve"] >= 0).sum()),
+                "odor_changes": len(changes),
+                "heartbeat": bool(len(rec)),
+                "controller_outages": len(outage), "controller_outage_s": float(outage["duration_s"].sum()),
+                "notes": notes}
+        if len(poke_df) and not info["pokes_with_odor"]:
+            notes.append(f"no poke delivered an odor with fluidics {p['fluidics_version']}: check it")
+        stems = self._stems(table)
+        for key, frame, cols in (("changes", changes, self.change_columns), ("rate", rate, self.rate_columns),
+                                 ("outages", outage, self.outage_columns)):
+            columns = TIME_COLUMNS + cols
+            write_table(frame, stems[key], columns, table_metadata(columns, epoch, self.name, info))
+        columns = TIME_COLUMNS + self.poke_columns
+        log.info(f"\tpoke: {len(poke_df):,} pokes ({info['pokes_with_odor']:,} with odor), "
+                 f"{len(changes)} odor change(s), {len(outage)} controller outage(s) "
+                 f"({info['controller_outage_s'] / 3600:.2f} h), rate every {step:g} s with tau {p['tau_s']:g} s")
+        return write_table(poke_df, stems["pokes"], columns, table_metadata(columns, epoch, self.name, info))
+
+    def plot(self, table, epoch, path, params):
+        """Every experiment: light state, poke rate and raster over the epoch (the
+        main figure). Bonhoeffer also: ``_24h.png``, one row per day."""
+        from pirouette_data import pokes
+
+        p = pokes.poke_params(params)
+        stems = self._stems(table)
+        poke_df = table.read()
+        rate = pd.read_parquet(stems["rate"].with_suffix(".parquet"))
+        changes = pd.read_parquet(stems["changes"].with_suffix(".parquet"))
+        outage = pd.read_parquet(stems["outages"].with_suffix(".parquet"))
+        known = bool(table.metadata().get("pirouette:info", {}).get("heartbeat", True))
+        light_path = path.parent.parent / "luminance" / f"{epoch.session_name}_luminance.parquet"
+        light = None
+        if light_path.exists():
+            light = pd.read_parquet(light_path, columns=["sort_time_s", "light_state"])
+        else:
+            log.info(f"\tpoke: no {light_path.name}: overview without the light state")
+        names = {**dict(zip(changes["odor_valve"], changes["odor_name"])),
+                 **dict(zip(poke_df["odor_valve"], poke_df["odor_name"]))}
+        colors = pokes.odor_colors(names)
+        title = f"{epoch.session_name}: pokes ({p['experiment_type']}, fluidics {p['fluidics_version']})"
+        pokes.plot_overview(poke_df, rate, changes, epoch, path, light, colors, p["tau_s"], title,
+                            outage_sort_s=list(zip(outage["sort_time_s"], outage["end_sort_time_s"])),
+                            outages_known=known)
+        plots = [path.name]
+        if p["experiment_type"] == "bonhoeffer":
+            day_path = path.with_name(f"{path.stem}_24h.png")
+            pokes.plot_24h(poke_df, rate, epoch, day_path, colors, p["tau_s"], title, changes=changes)
+            plots.append(day_path.name)
+        return {"plots": plots, "light_state": light is not None}
+
+
+MODALITIES: dict[str, Modality] = {m.name: m for m in (Acceleration(), Luminance(), Poke())}
 
 
 def modality(name: str) -> Modality:
@@ -1093,6 +1339,17 @@ def dispatch(data_dir: Path, results_dir: Path, segment_hours: int, modalities: 
         # Fail here, not in every instance
         acceleration_downsample_hz(modalities["acceleration"])
         bno_time_source(modalities["acceleration"])
+    if "poke" in modalities:
+        from pirouette_data import pokes
+
+        p = pokes.poke_params(modalities["poke"])
+        if p["experiment_type"] in pokes.SKIP_EXPERIMENTS:
+            log.info(f"poke: experiment type {p['experiment_type']} has no poke analyses: poke dropped")
+            modalities = {k: v for k, v in modalities.items() if k != "poke"}
+        else:
+            # The checked values go to every segment (the odor mapping as {valve: name})
+            modalities = {**modalities, "poke": {**modalities["poke"], **p, "odor_mapping": {
+                str(k): v for k, v in p["odor_mapping"].items()}}}
     jobs = {}
     for p in find_files(data_dir, "job*.json"):
         try:
